@@ -881,12 +881,46 @@ def _daily_audit():
         admin_news.maybe_audit(tg)
 
 
-def _is_admin(user_id):
-    """اگر ADMIN_USER_IDS خالی باشد همه اجازه دارند (رفتار قدیم)،
-    وگرنه فقط آیدی‌های فهرست شده اجازه دارند."""
+_MEMBER_CACHE = {}          # (group, user_id) -> (expires_at, allowed)
+_MEMBER_CACHE_TTL = 300
+
+
+def _in_admin_group(user_id, chat_id=None):
+    """آیا کاربر به گروه ADMIN_CHAT_ID (env) دسترسی دارد؟
+    پیامی که از خود گروه می‌آید یعنی فرستنده به آن دسترسی دارد؛ برای بقیه
+    از getChatMember تلگرام استفاده می‌شود (با کش کوتاه تا سهمیه هدر نرود)."""
+    group = str(getattr(config, "ADMIN_CHAT_ID", "") or "").strip()
+    if not group or not user_id:
+        return False
+    if chat_id is not None and str(chat_id) == group:
+        return True
+    key = (group, str(user_id))
+    now = time.time()
+    cached = _MEMBER_CACHE.get(key)
+    if cached and cached[0] > now:
+        return cached[1]
+    try:
+        member = tg.call("getChatMember", chat_id=group, user_id=user_id)
+    except Exception as exc:
+        log.debug("getChatMember failed: %s", exc)
+        return False
+    if not isinstance(member, dict):
+        return False
+    status = member.get("status")
+    allowed = status in ("creator", "administrator", "member") or (
+        status == "restricted" and bool(member.get("is_member")))
+    _MEMBER_CACHE[key] = (now + _MEMBER_CACHE_TTL, allowed)
+    return allowed
+
+
+def _is_admin(user_id, chat_id=None):
+    """همه‌ی اعضای گروه ادمین (ADMIN_CHAT_ID) و آیدی‌های ADMIN_USER_IDS مجازند.
+    اگر ADMIN_USER_IDS خالی باشد همه اجازه دارند (رفتار قدیم)."""
     if not config.ADMIN_USER_IDS:
         return True
-    return user_id in config.ADMIN_USER_IDS
+    if user_id in config.ADMIN_USER_IDS:
+        return True
+    return _in_admin_group(user_id, chat_id)
 
 
 def _callback_problem(cq, key, action, text):
@@ -920,7 +954,7 @@ def handle_callback(cq):
     from_user = cq.get("from", {})
     user = from_user.get("first_name", "admin")
 
-    if not _is_admin(from_user.get("id")):
+    if not _is_admin(from_user.get("id"), chat_id):
         tg.answer_callback(cid, "\u26d4 اجازه نداری این دکمه را بزنی.")
         log.warning(
             "\u062aلاش دکمه از کاربر غیرمجاز: %s (%s)",
@@ -1370,13 +1404,13 @@ def handle_message(m):
         or first_command.startswith("ادیت ")
         or first_command.startswith("ویرایش ")
     )
-    if _is_admin(from_user.get("id")) and is_edit_command:
+    if _is_admin(from_user.get("id"), chat_id) and is_edit_command:
         _apply_reply_edit(m)
         return
 
     # لینک خام توییت → استخراج کامل مثل بقیه خبرها (ادمین خودش انتخابش کرده،
     # پس فیلترهای سن/طول/کلیدواژه اینجا معنا ندارند)
-    if _TWEET_LINK_ONLY.match(text) and _is_admin(from_user.get("id")):
+    if _TWEET_LINK_ONLY.match(text) and _is_admin(from_user.get("id"), chat_id):
         status = tg.send_message(chat_id, "\U0001F50E در حال استخراج توییت...", silent=True,
                                  reply_to=m.get("message_id"))
         threading.Thread(target=_handle_tweet_link,
@@ -1386,7 +1420,7 @@ def handle_message(m):
         return
 
     # لینک سایت باشگاه → استخراج به‌عنوان پست معمولی (نه مقاله/Telegraph)
-    if _LFC_LINK_ONLY.match(text) and _is_admin(from_user.get("id")):
+    if _LFC_LINK_ONLY.match(text) and _is_admin(from_user.get("id"), chat_id):
         status = tg.send_message(chat_id, "🔎 در حال استخراج خبر...", silent=True,
                                  reply_to=m.get("message_id"))
         threading.Thread(target=_handle_lfc_link,
@@ -1398,7 +1432,7 @@ def handle_message(m):
     # سایر لینک‌ها فقط وقتی خط لوله مقاله با env روشن شده باشد پردازش می‌شوند.
     if (getattr(config, "ENABLE_ARTICLES", False)
             and _ARTICLE_LINK_ONLY.match(text)
-            and _is_admin(from_user.get("id"))):
+            and _is_admin(from_user.get("id"), chat_id)):
         status = tg.send_message(chat_id, "📄 در حال آرشیو و ترجمه مقاله...", silent=True,
                                  reply_to=m.get("message_id"))
         threading.Thread(target=_handle_article_link,
@@ -1412,7 +1446,7 @@ def handle_message(m):
     cmd = text.split()[0].split("@")[0]
 
     # /id همیشه باز می‌ماند تا خودت بتونی آیدیات را بگیری و توی ADMIN_USER_IDS بگذاری
-    if cmd != "/id" and not _is_admin(from_user.get("id")):
+    if cmd != "/id" and not _is_admin(from_user.get("id"), chat_id):
         tg.send_message(chat_id, "\u26d4 اجازه نداری این دستور را بزنی.")
         log.warning(
             "\u062aلاش دستور از کاربر غیرمجاز: %s (%s)",

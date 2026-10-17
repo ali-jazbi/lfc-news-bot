@@ -208,3 +208,32 @@ def test_send_to_channel_records_feedback(patched_main, sample_item):
                            (key,)).fetchall()
     assert len(rows) == 1
     assert rows[0]["human_action"] == "send_to_channel"
+
+
+def test_group_member_can_use_commands_without_being_in_admin_user_ids(patched_main, monkeypatch):
+    """هر کسی که به گروه ADMIN_CHAT_ID دسترسی دارد مجاز است، نه فقط ADMIN_USER_IDS."""
+    import config
+    import main
+    monkeypatch.setattr(config, "ADMIN_USER_IDS", [7])
+    monkeypatch.setattr(config, "ADMIN_CHAT_ID", "-100")
+    main._MEMBER_CACHE.clear()
+    main.handle_message({"text": "/status", "chat": {"id": -100}, "from": {"id": 8}})
+    assert "ربات فعال است" in main.tg.sent_messages[-1]
+
+
+def test_group_member_is_allowed_by_membership_check_in_other_chats(patched_main, monkeypatch):
+    import config
+    import main
+    monkeypatch.setattr(config, "ADMIN_USER_IDS", [7])
+    monkeypatch.setattr(config, "ADMIN_CHAT_ID", "-100")
+    main._MEMBER_CACHE.clear()
+    monkeypatch.setattr(main.tg, "call",
+                        lambda method, **p: {"status": "member"} if method == "getChatMember" else None,
+                        raising=False)
+    assert main._is_admin(8, -123) is True
+
+    def _left(method, **p):
+        return {"status": "left"}
+    monkeypatch.setattr(main.tg, "call", _left, raising=False)
+    main._MEMBER_CACHE.clear()
+    assert main._is_admin(9, -123) is False
