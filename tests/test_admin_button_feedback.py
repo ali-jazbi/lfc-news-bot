@@ -17,6 +17,12 @@ def save_news(item, **payload):
     return db.save(dict(item, translated={'title': '', 'body': 'لیورپول پیروز شد.'}, **payload), status='sent_admin')
 
 
+def test_default_relevance_buttons_only_allow_marking_unrelated(sample_item):
+    key = save_news(sample_item)
+    buttons = formatter.keyboard(key)['inline_keyboard'][3]
+    assert buttons == [{'text': '❌ نامرتبط', 'callback_data': f'irr:{key}'}]
+
+
 @pytest.mark.parametrize('action,choice', [('rel', 'related'), ('irr', 'unrelated')])
 def test_feedback_is_a_toast_and_only_selected_choice_survives_restart(patched_main, sample_item, action, choice):
     key = save_news(sample_item)

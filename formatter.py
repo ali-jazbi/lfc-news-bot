@@ -314,8 +314,8 @@ def relevance_buttons(key, choice=None):
     if choice in ('related', 'unrelated'):
         label = '✅ مرتبط' if choice == 'related' else '❌ نامرتبط'
         return [{'text': label + ' · انتخاب‌شده', 'callback_data': f'relstate:{key}'}]
-    return [{'text': '✅ مرتبط', 'callback_data': f'rel:{key}'},
-            {'text': '❌ نامرتبط', 'callback_data': f'irr:{key}'}]
+    # News is considered relevant unless an admin explicitly marks it unrelated.
+    return [{'text': '❌ نامرتبط', 'callback_data': f'irr:{key}'}]
 
 
 def selected_relevance(markup, key, choice):
