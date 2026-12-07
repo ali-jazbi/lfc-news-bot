@@ -1627,7 +1627,10 @@ def main():
     ap.add_argument("--test", action="store_true", help="یک سیکل با فیلتر تکراری خاموش")
     ap.add_argument("--sample", action="store_true", help="ارسال خبرهای نمونه")
     ap.add_argument("--dry-run", action="store_true", help="بدون ارسال به تلگرام")
+    ap.add_argument("--commands-only", action="store_true", help="دریافت دستورات تلگرام بدون چک دوره‌ای خبرها")
     args = ap.parse_args()
+    if args.commands_only and (args.once or args.test or args.sample or args.dry_run):
+        ap.error("--commands-only cannot be combined with --once, --test, --sample, or --dry-run")
     DRY_RUN = args.dry_run
     _service_mode = not (args.once or args.test or args.sample)
 
@@ -1671,8 +1674,11 @@ def main():
         log.info("cycle finished and bot closed - buttons only work while the bot is running: python main.py")
         return
 
-    threading.Thread(target=poller_loop, daemon=True).start()
-    log.info("service active - checking sources every %d seconds", config.POLL_INTERVAL)
+    if args.commands_only:
+        log.info("service active - accepting Telegram commands only")
+    else:
+        threading.Thread(target=poller_loop, daemon=True).start()
+        log.info("service active - checking sources every %d seconds", config.POLL_INTERVAL)
     try:
         bot_loop()
     except KeyboardInterrupt:
