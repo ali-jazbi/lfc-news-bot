@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parent
 ASSETS = ROOT / 'assets' / 'news-cards'
 FONTS = {
     'cardv': ASSETS / 'Vazirmatn.ttf',
-    'cardy': ROOT / 'data' / 'news-card-fonts' / 'YekanBakh.ttf',
+    'cardy': ASSETS / 'YekanBakh.ttf',
 }
 RTL_LAYOUT = {'direction': 'rtl', 'language': 'fa'} if features.check('raqm') else {}
 FA_DIGITS = str.maketrans('0123456789', '۰۱۲۳۴۵۶۷۸۹')

@@ -57,7 +57,7 @@ In the admin group, choose Vazirmatn or Yekan Bakh under a news preview, then ch
 
 Use `/digest` or `خلاصه امروز` in the admin group for up to four of the most important saved Persian stories published since the start of the current Tehran calendar day. If none are available, the bot offers to summarize the latest ten distinct saved stories. Choose a font, then the lead news photo, graphic cream, or graphic maroon layout. The cards show dates in the Solar Hijri calendar.
 
-Vazirmatn is bundled. For Yekan Bakh, place your licensed variable font at `data/news-card-fonts/YekanBakh.ttf` on the bot host. Convert a WOFF2 source with `fonttools ttLib.woff2 decompress -o data/news-card-fonts/YekanBakh.ttf YekanBakh-VF.woff2` using `fonttools[woff]`.
+Vazirmatn and Yekan Bakh are loaded from `assets/news-cards/`. Keep the deployment's Yekan Bakh license on the server. The included OFL license applies to Vazirmatn.
 
 Photo digests use the lead story’s saved Telegram preview first, then its source image. If neither is available, the bot offers the graphic layouts. New previews save their Telegram photo ID automatically. For older posts with an attached photo, opening the font menu on the original admin preview also saves that ID.
 
