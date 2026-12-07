@@ -355,5 +355,7 @@ def keyboard(key, mode="manual", relevance=None):
             relevance_buttons(key, relevance),
             [{"text": "📚 منابع خبر", "callback_data": f"story:{key}"},
              {"text": "🔗 مسیر ترجمه", "callback_data": f"chain:{key}"}],
+            [{"text": "ساخت عکس با وزیرمتن", "callback_data": f"cardv:{key}"},
+             {"text": "ساخت عکس با یکان‌بخ", "callback_data": f"cardy:{key}"}],
         ]
     }

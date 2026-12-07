@@ -51,6 +51,16 @@ For a direct Python deployment, enable `UPDATE_ENABLED=true` and set explicit
 checks the update and restarts this bot. See [setup and testing](docs/bot-update.md).
 Keep this disabled for Docker deployments, which should rebuild their image.
 
+## Admin news cards
+
+In the admin group, choose Vazirmatn or Yekan Bakh under a news preview, then choose black, red, or cream. On a card request, the configured translation models turn the saved Persian text into a headline, a short detail and a topic label. Font and theme changes reuse successful copy while the bot is running. If the models are unavailable, the card uses the saved text. Photos, album images and video thumbnails can illustrate a card. A story without a usable image gets a branded graphic.
+
+Use `/digest` or `خلاصه امروز` in the admin group for up to four of the most important saved Persian stories published since the start of the current Tehran calendar day. If none are available, the bot offers to summarize the latest ten distinct saved stories. Choose a font, then the lead news photo, graphic cream, or graphic maroon layout. The cards show dates in the Solar Hijri calendar.
+
+Vazirmatn is bundled. For Yekan Bakh, place your licensed variable font at `data/news-card-fonts/YekanBakh.ttf` on the bot host. Convert a WOFF2 source with `fonttools ttLib.woff2 decompress -o data/news-card-fonts/YekanBakh.ttf YekanBakh-VF.woff2` using `fonttools[woff]`.
+
+Photo digests use the lead story’s saved Telegram preview first, then its source image. If neither is available, the bot offers the graphic layouts. New previews save their Telegram photo ID automatically. For older posts with an attached photo, opening the font menu on the original admin preview also saves that ID.
+
 ## Project structure
 
 | File | Responsibility |

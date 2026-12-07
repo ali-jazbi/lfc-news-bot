@@ -53,7 +53,7 @@ from sources.base import SourceBatch
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from ai.tracing import news_id_of, trace
 from sources import lfc_official, romano, twitter, outlet_rss, bluesky
-from telegram_api import Telegram
+from telegram_api import Telegram, preview_photo_id
 
 
 def _setup_logging():
@@ -491,6 +491,7 @@ def _process_item_internal(item, key, force=False, reply_to=None):
             log.warning("video pipeline failed: %s", e)
 
     msg = None
+    preview_media = None
     if video and not video_sent_by_userbot and not DRY_RUN:
         # چند ویدیو → آلبوم ویدیویی با یک کپشن مشترک روی مورد اول
         to_send = video_urls if len(video_urls) >= 2 else ([video] if video else [])
@@ -500,6 +501,7 @@ def _process_item_internal(item, key, force=False, reply_to=None):
                                      silent=not high,
                                      media_type="video")
             if res:
+                preview_media = res
                 msg = tg.send_message(
                     config.ADMIN_CHAT_ID,
                     "\u200b",
@@ -510,8 +512,10 @@ def _process_item_internal(item, key, force=False, reply_to=None):
             else:
                 log.warning("video album failed (%s) — falling back to individual videos", tg.last_error)
                 for vurl in to_send:
-                    tg.send_video(config.ADMIN_CHAT_ID, vurl, silent=not high,
-                                  thumb=thumb_local or thumb, reply_to=reply_to)
+                    sent_video = tg.send_video(config.ADMIN_CHAT_ID, vurl, silent=not high,
+                                               thumb=thumb_local or thumb, reply_to=reply_to)
+                    if preview_photo_id(sent_video) and not preview_media:
+                        preview_media = sent_video
                 msg = tg.send_message(
                     config.ADMIN_CHAT_ID,
                     caption,
@@ -523,7 +527,7 @@ def _process_item_internal(item, key, force=False, reply_to=None):
             if video_local:
                 try:
                     with open(video_local, "rb") as fh:
-                        tg.upload_video(config.ADMIN_CHAT_ID, fh.read(),
+                        preview_media = tg.upload_video(config.ADMIN_CHAT_ID, fh.read(),
                                         silent=not high,
                                         filename=os.path.basename(video_local),
                                         reply_to=reply_to)
@@ -540,7 +544,7 @@ def _process_item_internal(item, key, force=False, reply_to=None):
                                         reply_markup=formatter.keyboard(key, config.PUBLISH_MODE),
                                         silent=not high, thumb=thumb, reply_to=reply_to)
                 else:
-                    tg.send_video(config.ADMIN_CHAT_ID, video, silent=not high, thumb=thumb, reply_to=reply_to)
+                    preview_media = tg.send_video(config.ADMIN_CHAT_ID, video, silent=not high, thumb=thumb, reply_to=reply_to)
             # Local uploads and long captions always receive the complete text separately.
             if not msg or len(caption.encode('utf-16-le')) // 2 > 1024:
                 msg = tg.send_message(config.ADMIN_CHAT_ID, caption,
@@ -549,7 +553,7 @@ def _process_item_internal(item, key, force=False, reply_to=None):
     elif len(images) >= 2:
         # دکمه روی آلبوم کار نمی‌کند — اول آلبوم را جدا می‌فرستیم،
         # بعد کپشن + دکمه‌ها را به صورت پیام متنی جداگانه
-        tg.send_media_group(config.ADMIN_CHAT_ID, images, silent=not high)
+        preview_media = tg.send_media_group(config.ADMIN_CHAT_ID, images, silent=not high)
         msg = tg.send_message(
             config.ADMIN_CHAT_ID,
             caption,
@@ -570,7 +574,8 @@ def _process_item_internal(item, key, force=False, reply_to=None):
         )
     if msg:
         status = db.STATUS_PENDING_ADMIN if config.HERMES_ENABLED else "sent_admin"
-        db.set_admin_msg(key, msg.get("message_id"), status=status)
+        db.set_admin_msg(key, msg.get("message_id"), status=status,
+                         preview_photo_id=preview_photo_id(preview_media) or preview_photo_id(msg))
         trace(nid, "TELEGRAM", upload="success")
 
         # متن  دیگر پیام جدا نمی‌گیرد — دکمه‌ی «📄 متن اصلی» روی همان پیش‌نمایش هست.
@@ -793,7 +798,7 @@ def retry_pending_sends(limit=5):
             tg.last_error = str(e)
         if msg:
             db.set_admin_msg(key, msg.get("message_id"),
-                             status=db.STATUS_PENDING_ADMIN)
+                             status=db.STATUS_PENDING_ADMIN, preview_photo_id=preview_photo_id(msg))
             trace(nid, "TELEGRAM", retry="success")
             retried += 1
         else:
@@ -966,6 +971,9 @@ def handle_callback(cq):
         tg.answer_callback(cid)
         return
     action, key = data.split(":", 1)
+    if action.startswith("digest"):
+        _handle_digest_callback(cid, chat_id, msg_id, action, key)
+        return
     if admin_news.callback(tg, cq, action, key):
         return
     row = db.get(key)
@@ -973,7 +981,32 @@ def handle_callback(cq):
         tg.answer_callback(cid, "این خبر دیگر در دیتابیس نیست")
         return
 
-    if action == 'notice':
+    font_action, _, theme = action.partition("_")
+    if font_action in ("cardv", "cardy"):
+        if str(chat_id) != str(config.ADMIN_CHAT_ID):
+            tg.answer_callback(cid, "ساخت عکس در گروه ادمین در دسترس است.")
+            return
+        import news_cards
+        if not theme:
+            if msg_id == row['admin_msg'] and preview_photo_id(msg):
+                db.remember_preview_photo(key, preview_photo_id(msg))
+            tg.answer_callback(cid)
+            tg.send_message(chat_id, "رنگ کارت خبر را انتخاب کن.",
+                            reply_markup=news_cards.theme_keyboard(key, font_action),
+                            silent=True, reply_to=msg_id)
+        elif theme in news_cards.THEMES:
+            tg.answer_callback(cid, "در حال ساخت عکس…")
+            preview = msg.get('reply_to_message') or {}
+            photos = preview.get('photo') if preview.get('message_id') == row['admin_msg'] else None
+            photo_id = preview_photo_id(preview) if photos else row.get('preview_photo_id')
+            if photos and photo_id != row.get('preview_photo_id'):
+                db.remember_preview_photo(key, photo_id)
+            threading.Thread(target=_send_news_card,
+                             args=(chat_id, msg_id, row['payload'], font_action, theme, photo_id),
+                             daemon=True).start()
+        else:
+            tg.answer_callback(cid, "این رنگ در دسترس نیست.")
+    elif action == 'notice':
         admin_news._toast(tg, cid, row['payload'].get('button_error') or 'خطایی ثبت نشده است.')
     elif action == "orig":
         # متن  دست‌نخورده — فقط وقتی ادمین بخواهد ارسال می‌شود
@@ -1032,6 +1065,99 @@ def handle_callback(cq):
             tg.edit_text(chat_id, msg_id, new_caption, kb)
     else:
         tg.answer_callback(cid)
+
+
+def _offer_recent_digest(chat_id, msg_id, cutoff):
+    import news_digest
+
+    tg.send_message(chat_id, "برای امروز خبر فارسی آماده‌ای پیدا نشد. از حداکثر ۱۰ خبر اخیرِ متمایز خلاصه بسازم؟",
+                    reply_markup=news_digest.recent_keyboard(cutoff), silent=True, reply_to=msg_id)
+
+
+def _handle_digest_callback(cid, chat_id, msg_id, action, key):
+    if str(chat_id) != str(config.ADMIN_CHAT_ID):
+        tg.answer_callback(cid, "خلاصهٔ امروز در گروه ادمین در دسترس است.")
+        return
+    import news_digest
+
+    font_action, _, theme = action.partition("_")
+    recent = key.startswith('r')
+    stamp = key.removeprefix('r')
+    is_recent_offer = action == 'digest_recent' and recent
+    if ((font_action not in news_digest.FONT_ACTIONS and not is_recent_offer)
+            or not (len(stamp) == 13 and stamp.isascii() and stamp.isdecimal())):
+        tg.answer_callback(cid, "برای شروع دوباره /digest را بزن.")
+        return
+    cutoff = int(stamp)
+    now = time.time_ns() // 1_000_000
+    if cutoff > now or news_digest.local_time(cutoff).date() != news_digest.local_time(now).date():
+        tg.answer_callback(cid, "این منو برای امروز نیست. دوباره /digest را بزن.")
+        return
+    if is_recent_offer:
+        if not news_digest.select_stories(cutoff, recent=True):
+            tg.answer_callback(cid, "در خبرهای قبلی هم خبر فارسی آماده‌ای پیدا نشد.", alert=True)
+            return
+        tg.answer_callback(cid)
+        tg.send_message(chat_id, "فونت خلاصهٔ خبرهای اخیر را انتخاب کن.",
+                        reply_markup=news_digest.font_keyboard(cutoff, recent=True), silent=True, reply_to=msg_id)
+    elif not theme:
+        tg.answer_callback(cid)
+        tg.send_message(chat_id, "طرح کارت خلاصه را انتخاب کن.",
+                        reply_markup=news_digest.theme_keyboard(font_action, cutoff, recent=recent),
+                        silent=True, reply_to=msg_id)
+    elif theme in news_digest.THEMES:
+        tg.answer_callback(cid, "در حال ساخت کارت خلاصه…")
+        threading.Thread(target=_send_digest, args=(chat_id, msg_id, cutoff, font_action, theme, recent),
+                         daemon=True).start()
+    else:
+        tg.answer_callback(cid, "این طرح در دسترس نیست.")
+
+
+@bot_update.activity
+def _send_digest(chat_id, msg_id, cutoff, font_action, theme, recent):
+    import news_cards
+    import news_digest
+
+    try:
+        image_bytes = news_digest.build_digest(cutoff, font_action, theme, tg.fetch_image, recent=recent,
+                                              download_preview=tg.download_preview_photo)
+    except news_digest.EmptyDigest:
+        if recent:
+            tg.send_message(chat_id, "در خبرهای قبلی هم خبر فارسی آماده‌ای پیدا نشد.", silent=True, reply_to=msg_id)
+        else:
+            _offer_recent_digest(chat_id, msg_id, cutoff)
+        return
+    except news_cards.CardError as error:
+        tg.send_message(chat_id, str(error), silent=True, reply_to=msg_id)
+        return
+    except Exception:
+        log.exception("news digest render failed")
+        tg.send_message(chat_id, "ساخت کارت خلاصه ناموفق بود.", silent=True, reply_to=msg_id)
+        return
+    if not tg.upload_photo(chat_id, image_bytes, caption=None, filename="news-digest.jpg",
+                           silent=True, reply_to=msg_id):
+        tg.send_message(chat_id, "ارسال خلاصه ناموفق بود. می‌توانی دوباره طرح را انتخاب کنی.",
+                        silent=True, reply_to=msg_id)
+
+
+@bot_update.activity
+def _send_news_card(chat_id, msg_id, item, font_action, theme, photo_id=None):
+    import news_cards
+
+    try:
+        preview = tg.download_preview_photo(photo_id) if photo_id else None
+        image_bytes = news_cards.build_card(item, font_action, theme, tg.fetch_image, preview=preview)
+    except news_cards.CardError as error:
+        tg.send_message(chat_id, str(error), silent=True, reply_to=msg_id)
+        return
+    except Exception:
+        log.exception("news card render failed")
+        tg.send_message(chat_id, "ساخت کارت خبر ناموفق بود.", silent=True, reply_to=msg_id)
+        return
+    if not tg.upload_photo(chat_id, image_bytes, caption=None, filename="news-card.jpg",
+                           silent=True, reply_to=msg_id):
+        tg.send_message(chat_id, "ارسال کارت ناموفق بود. می‌توانی دوباره رنگ را انتخاب کنی.",
+                        silent=True, reply_to=msg_id)
 
 
 # فقط لینک توییت (با یا بدون https / www / mobile / query مثل ?s=46 از اپ موبایل)
@@ -1441,9 +1567,12 @@ def handle_message(m):
                          daemon=True).start()
         return
 
-    if not text.startswith("/"):
-        return
-    cmd = text.split()[0].split("@")[0]
+    if not cmd:
+        phrase = re.sub(r'[\u0650\u0654]', '', text).replace('\u200c', ' ').replace('ي', 'ی').replace('ۀ', 'ه')
+        phrase = ' '.join(phrase.rstrip(' .!?؟').split())
+        if not re.fullmatch(r'خلاصه(?: ی)? (?:(?:خبر(?: ?های)?|اخبار) )?امروز', phrase):
+            return
+        cmd = '/digest'
 
     # /id همیشه باز می‌ماند تا خودت بتونی آیدیات را بگیری و توی ADMIN_USER_IDS بگذاری
     if cmd != "/id" and not _is_admin(from_user.get("id"), chat_id):
@@ -1499,6 +1628,19 @@ def handle_message(m):
         tg.send_message(chat_id, _tail_errors())
     elif cmd == "/log":
         tg.send_message(chat_id, _tail_log())
+    elif cmd == "/digest":
+        if str(chat_id) != str(config.ADMIN_CHAT_ID):
+            tg.send_message(chat_id, "خلاصهٔ امروز در گروه ادمین در دسترس است.")
+            return
+        import news_digest
+
+        cutoff = time.time_ns() // 1_000_000
+        if news_digest.select_stories(cutoff):
+            tg.send_message(chat_id, "فونت خلاصهٔ خبرهای امروز را انتخاب کن.",
+                            reply_markup=news_digest.font_keyboard(cutoff), silent=True,
+                            reply_to=m.get("message_id"))
+        else:
+            _offer_recent_digest(chat_id, m.get("message_id"), cutoff)
     elif cmd == "/sample":
         tg.send_message(chat_id, "در حال ساخت خبر نمونه...")
         threading.Thread(
@@ -1537,6 +1679,7 @@ def handle_message(m):
             "/retry شناسه — تلاش دوباره خبر ناموفق\n"
             "/id — نمایش chat_id این گروه\n"
             "/status — وضعیت ربات\n"
+            "/digest — ساخت کارت خلاصهٔ خبرهای امروز\n"
             "/sample — ارسال یک خبر نمونه برای تست\n"
             "/check — چک فوری منابع واقعی\n"
             "/health — وضعیت سرویس‌های ترجمه و منابع\n"

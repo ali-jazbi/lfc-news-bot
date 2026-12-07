@@ -147,6 +147,7 @@ _COLUMN_MIGRATIONS = (
     "ALTER TABLE items ADD COLUMN next_retry_at REAL DEFAULT 0",
     "ALTER TABLE items ADD COLUMN canonical_url TEXT",
     "ALTER TABLE items ADD COLUMN story_key TEXT",
+    "ALTER TABLE items ADD COLUMN preview_photo_id TEXT",
     "ALTER TABLE person_names ADD COLUMN roster_seen_at REAL DEFAULT 0",
 )
 
@@ -525,11 +526,17 @@ def update_payload(key: str, item: dict, status=None):
         _c().commit()
 
 
-def set_admin_msg(key: str, msg_id, status="sent_admin"):
+def remember_preview_photo(key, photo_id):
+    with _lock:
+        _c().execute("UPDATE items SET preview_photo_id=? WHERE key=?", (photo_id, key))
+        _c().commit()
+
+
+def set_admin_msg(key: str, msg_id, status="sent_admin", preview_photo_id=None):
     with _lock:
         _c().execute(
-            "UPDATE items SET admin_msg=?, status=? WHERE key=?",
-            (msg_id, status, key),
+            "UPDATE items SET admin_msg=?, status=?, preview_photo_id=COALESCE(?,preview_photo_id) WHERE key=?",
+            (msg_id, status, preview_photo_id, key),
         )
         _c().commit()
 
@@ -564,6 +571,15 @@ def get_by_admin_msg(msg_id) -> "dict | None":
 def count() -> int:
     with _lock:
         return _c().execute("SELECT COUNT(*) FROM items").fetchone()[0]
+
+
+def digest_rows(start, end):
+    statuses = (STATUS_PENDING_ADMIN, 'sent_admin', STATUS_APPROVED, STATUS_PUBLISHED)
+    with _lock:
+        return _c().execute(
+            'SELECT payload, analysis, status, story_key, canonical_url, preview_photo_id FROM items WHERE created_at BETWEEN ? AND ? '
+            'AND status IN (?, ?, ?, ?)', (start, end, *statuses),
+        ).fetchall()
 
 
 # ------------------------------------------------------------------ state machine

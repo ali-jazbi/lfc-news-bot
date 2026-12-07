@@ -76,6 +76,15 @@ def news_db(tmp_db):
     return tmp_db
 
 
+@pytest.fixture()
+def offline_card_copy(monkeypatch):
+    import card_copy
+    monkeypatch.setattr(card_copy.translate, '_get_router', lambda: (None, []))
+    card_copy._generate.cache_clear()
+    yield
+    card_copy._generate.cache_clear()
+
+
 @pytest.fixture(autouse=True)
 def isolated_pipeline_storage(tmp_db):
     """Polling/checkpoint/name tests must never open the local production database."""
@@ -129,6 +138,10 @@ def irrelevant_item():
 # ---------------------------------------------------------------- فیک تلگرام
 class FakeTelegram:
     """شبیه‌ساز telegram_api.Telegram — همه متدها record می‌شوند."""
+
+    def download_preview_photo(self, file_id):
+        self.calls.append(("download_preview_photo", file_id))
+        return None
 
     def __init__(self):
         self.calls = []

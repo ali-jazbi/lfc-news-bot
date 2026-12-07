@@ -11,6 +11,23 @@ log = logging.getLogger("telegram")
 API_BASE = "https://api.telegram.org/bot"
 
 
+def preview_photo_id(messages):
+    if not isinstance(messages, list):
+        messages = [messages]
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        if message.get('preview_photo_id'):
+            return message['preview_photo_id']
+        photos = message.get('photo') or []
+        if photos:
+            return max(photos, key=lambda p: p['width'] * p['height'])['file_id']
+        thumb = (message.get('video') or {}).get('thumbnail') or {}
+        if thumb.get('file_id'):
+            return thumb['file_id']
+    return None
+
+
 class Telegram:
     def __init__(self, token=None, proxy=None):
         self.token = token or config.BOT_TOKEN
@@ -65,7 +82,7 @@ class Telegram:
                 if method == "getUpdates" and "Read timed out" in str(e):
                     log.debug("telegram getUpdates timeout (%s/3) — sleeping %ss", attempt + 1, wait)
                 else:
-                    log.warning("telegram %s error (%s/3): %s", method, attempt + 1, e)
+                    log.warning("telegram %s error (%s/3): %s", method, attempt + 1, type(e).__name__)
                 time.sleep(wait)
         return None
 
@@ -127,6 +144,16 @@ class Telegram:
             log.warning("telegram upload_photo error: %s", e)
             self.last_error = str(e)
         return None
+
+    def download_preview_photo(self, file_id):
+        info = self.call('getFile', file_id=file_id)
+        if not info or not info.get('file_path') or info.get('file_size', 0) > 15 * 1024 * 1024:
+            return None
+        try:
+            response = self.s.get(f"https://api.telegram.org/file/bot{self.token}/{info['file_path']}", timeout=20)
+            return response.content if response.ok else None
+        except requests.RequestException:
+            return None
 
     def fetch_image(self, image_url):
         """خودمان عکس را می‌گیریم (با User-Agent واقعی)."""
@@ -399,8 +426,14 @@ class Telegram:
                 return res
             log.warning("send with photo failed (%s) — text only will be sent", self.last_error)
         elif image:
-            if not self.send_photo(chat_id, image, "", None, silent):
+            sent_photo = self.send_photo(chat_id, image, "", None, silent)
+            if not sent_photo:
                 log.warning("separate photo send failed (%s)", self.last_error)
+            else:
+                message = self.send_message(chat_id, text, reply_markup, silent=silent, reply_to=reply_to)
+                if isinstance(message, dict):
+                    message['preview_photo_id'] = preview_photo_id(sent_photo)
+                return message
         return self.send_message(chat_id, text, reply_markup, silent=silent,
                                  reply_to=reply_to)
 
