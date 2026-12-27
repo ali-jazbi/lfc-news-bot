@@ -115,6 +115,20 @@ def queue(tg, chat_id, kind='pending', page=0, message_id=None):
     _view(tg, chat_id, '\n'.join(lines), {'inline_keyboard': buttons}, message_id)
 
 
+def caption_stamp(item):
+    return db.editorial_snapshot(formatter.build_caption(item, item['translated']))[:12]
+
+
+def review_keyboard(key, item):
+    markup = formatter.keyboard(key, config.PUBLISH_MODE)
+    stamp = caption_stamp(item)
+    for buttons in markup['inline_keyboard']:
+        for button in buttons:
+            if button['callback_data'].startswith(('pub:', 's2c:')):
+                button['callback_data'] += ':' + stamp
+    return markup
+
+
 def show_item(tg, chat_id, key, message_id=None):
     row = db.get(key)
     if not row:
@@ -129,7 +143,7 @@ def show_item(tg, chat_id, key, message_id=None):
     buttons = [[_button('📚 منابع خبر', 'story:' + (row['story_key'] or key)),
                 _button('🔗 مسیر ترجمه', 'chain:' + key)]]
     if row['status'] in ('sent_admin', 'pending_admin', 'approved') and item.get('translated'):
-        buttons = formatter.keyboard(key)['inline_keyboard']
+        buttons = review_keyboard(key, item)['inline_keyboard']
     elif row['status'] in ('failed', 'retry_pending', 'rejected', 'skipped'):
         buttons.append([_button('بازیابی در صف', 'recover:' + key)])
     elif row['status'] == 'awaiting_relevance':

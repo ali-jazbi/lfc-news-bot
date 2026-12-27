@@ -48,15 +48,14 @@ def local_time(cutoff):
     return datetime.fromtimestamp(cutoff / 1000, TEHRAN)
 
 
-def select_stories(cutoff, *, recent=False):
-    local = local_time(cutoff)
-    start = local.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-    end = cutoff / 1000
+def saved_stories(start, end, *, allow_saved_date=False):
     stories = []
-    for row in db.digest_rows(0 if recent else start, end):
+    for row in db.digest_rows(start, end):
         item = json.loads(row['payload'])
         published = news_policy.publication_time(item)
-        if published is None or published > end or (not recent and published < start) or item.get('source') == 'sample':
+        if published is None and allow_saved_date:
+            published = row['created_at']
+        if published is None or published > end or published < start or item.get('source') == 'sample':
             continue
         if source_policy.disabled_reason(item):
             continue
@@ -80,10 +79,17 @@ def select_stories(cutoff, *, recent=False):
         category = analysis.get('category')
         if not isinstance(category, str):
             category = None
-        stories.append({'item': item, 'title': title, 'subtitle': subtitle, 'preview_photo_id': row['preview_photo_id'],
+        stories.append({'item': item, 'key': row['key'], 'status': row['status'], 'title': title, 'subtitle': subtitle, 'preview_photo_id': row['preview_photo_id'],
                         'published': published, 'rank': (score, row['status'] == db.STATUS_PUBLISHED, published),
                         'category': category, 'url': row['canonical_url'], 'story_key': row['story_key']})
 
+    return stories
+
+
+def select_stories(cutoff, *, recent=False):
+    local = local_time(cutoff)
+    start = local.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    stories = saved_stories(0 if recent else start, cutoff / 1000)
     groups = []
     limit = 10 if recent else 4
     for story in sorted(stories, key=lambda entry: entry['published' if recent else 'rank'], reverse=True):
@@ -101,35 +107,37 @@ def select_stories(cutoff, *, recent=False):
     return sorted((best for _, best in groups), key=lambda story: story['rank'], reverse=True)[:4]
 
 
-def render(stories, date, font_path, theme, photo=None, *, recent=False):
+def render(stories, date, font_path, theme, photo=None, *, recent=False, story=False):
     count = len(stories)
-    rows_end = 1192
+    size = news_cards.STORY_SIZE if story else news_cards.SIZE
+    shift = 410 if story else 0
+    rows_end = 1192 + shift
     if theme == 'photo':
-        rows_top = {1: 760, 2: 650, 3: 527, 4: 344}[count]
+        rows_top = {1: 760, 2: 650, 3: 527, 4: 344}[count] + shift
         header_top = rows_top - 180
-        canvas = Image.new('RGB', news_cards.SIZE, '#111013')
+        canvas = Image.new('RGB', size, '#111013')
         cover = news_cards._picture(photo if photo is not None else news_cards.graphic_backdrop('black'),
                                     (1080, rows_top), '#111013', 0.22, 255, centering=(0.6, 0))
         canvas.paste(cover, (0, 0))
         ink, muted, accent, rule, logo = '#fff9f3', '#e1d6d2', '#ffc5c0', '#524344', 'cream'
     else:
-        canvas = news_cards.graphic_backdrop(theme)
+        canvas = news_cards.graphic_backdrop(theme, size)
         ink, muted, accent, rule, logo, panel, lead = {
             'cream': ('#24191b', '#514046', '#a3132b', '#ae9895', 'red', '#f4ebe1', '#fcf3e8'),
             'maroon': ('#fffbf2', '#f0d8d7', '#ffc3ad', '#a86b74', 'cream', '#431728', '#562035'),
         }[theme]
-        header_top, rows_top = 110, 343
+        header_top, rows_top = 110 + shift // 3, 343 + shift // 3
         if count == 1:
-            rows_top, rows_end = 468, 1012
+            rows_top, rows_end = 468 + shift // 2, 1012 + shift
 
     row_height = (rows_end - rows_top) // count
 
     draw = ImageDraw.Draw(canvas)
     if theme == 'photo':
-        draw.rectangle((0, 1337, 1079, 1349), fill='#db1222')
+        draw.rectangle((0, size[1]-13, 1079, size[1]-1), fill='#db1222')
     else:
-        draw.line((72, 85, 1008, 85), fill=rule, width=2)
-        draw.line((72, 302, 1008, 302), fill=rule, width=2)
+        draw.line((72, header_top-25, 1008, header_top-25), fill=rule, width=2)
+        draw.line((72, header_top+192, 1008, header_top+192), fill=rule, width=2)
         draw.rectangle((72, rows_top, 1008, rows_top + row_height * len(stories)), fill=panel, outline=rule)
         draw.rectangle((73, rows_top + 1, 1007, rows_top + row_height - 1), fill=lead)
         draw.rectangle((1004, rows_top + 1, 1007, rows_top + row_height - 1), fill=accent)
@@ -141,7 +149,7 @@ def render(stories, date, font_path, theme, photo=None, *, recent=False):
     header_font = news_cards._font(font_path, 91, 900)
     tag_font = news_cards._font(font_path, 27, 780)
     if recent and theme == 'photo':
-        draw.text((72, 1272), news_cards._shaped(date), font=date_font, fill=muted,
+        draw.text((72, 1272+shift), news_cards._shaped(date), font=date_font, fill=muted,
                   anchor='lm', **news_cards.RTL_LAYOUT)
     else:
         text(1008, header_top, date, date_font, '#fff4e9' if theme == 'photo' else muted)
@@ -163,6 +171,7 @@ def render(stories, date, font_path, theme, photo=None, *, recent=False):
         summary_font, details = news_cards._summary_layout(story['subtitle'], story['title'], font_path, width,
                                                           (34, 32, 30, 27) if count <= 2 else (29, 27, 25),
                                                           prefer_single_line=True)
+        news_cards.check_edits(story, headings, details)
         lines = [(s, heading_font, ink) for s in headings] + [(s, summary_font, muted) for s in details]
         heights = [draw.textbbox((0, 0), news_cards._shaped(s), font=f, anchor='rt',
                                  **news_cards.RTL_LAYOUT)[3] for s, f, _ in lines]
@@ -176,19 +185,22 @@ def render(stories, date, font_path, theme, photo=None, *, recent=False):
             text(title_x, top, line, font, color)
             top += heights[i] + (gaps[i] if i < len(gaps) else 0)
 
-    draw.line((72, 1212, 1008, 1212), fill=rule, width=2)
+    draw.line((72, 1212+shift, 1008, 1212+shift), fill=rule, width=2)
     with Image.open(news_cards.ASSETS / f'logo-{logo}.png') as mark:
         mark = mark.resize((216, round(mark.height * 216 / mark.width)), Image.Resampling.LANCZOS)
-        canvas.paste(mark, (792, 1235), mark)
+        canvas.paste(mark, (792, 1235+shift), mark)
     output = BytesIO()
     canvas.save(output, format='JPEG', quality=94, subsampling=0)
     return output.getvalue()
 
 
-def build_digest(cutoff, action, theme, fetch_image, *, recent=False, download_preview=None):
+def build_digest(cutoff, action, theme, fetch_image, *, recent=False, download_preview=None, story=False,
+                 draft=None):
     stories = select_stories(cutoff, recent=True) if recent else select_stories(cutoff)
     if not stories:
         raise EmptyDigest('خبر فارسی قابل استفاده‌ای در بازهٔ انتخاب‌شده پیدا نشد.')
+    if draft is not None:
+        draft['snapshot'] = db.editorial_snapshot([s['item'] for s in stories])
     font = news_cards.font_for_card(FONT_ACTIONS[action][0])
     photo = None
     if theme == 'photo':
@@ -205,7 +217,11 @@ def build_digest(cutoff, action, theme, fetch_image, *, recent=False, download_p
     else:
         date = news_cards.format_jalali(local_time(cutoff).date(), '%A %d %B %Y')
     cards = []
-    for story in stories:
-        title, detail, tag = card_copy.for_item(story['item'], story.get('category'))
-        cards.append({'title': title or story['title'], 'subtitle': detail, 'tag': tag})
-    return render(cards, date, font, theme, photo, recent=recent)
+    for entry in stories:
+        title, detail, tag = card_copy.for_item(entry['item'], entry.get('category'))
+        cards.append({'title': title or entry['title'], 'subtitle': detail, 'tag': tag})
+    if draft is not None:
+        draft.update(kind='digest', keys=[entry['key'] for entry in stories], entries=cards,
+                     photo=stories[0].get('preview_photo_id'), date=date, theme=theme,
+                     font=FONT_ACTIONS[action][0], recent=recent, story=story)
+    return render(cards, date, font, theme, photo, recent=recent, story=story)

@@ -17,6 +17,7 @@ import news_policy
 
 
 SIZE = (1080, 1350)
+STORY_SIZE = (1080, 1920)
 THEMES = {'black': 'مشکی', 'red': 'قرمز', 'cream': 'کرم'}
 ROOT = Path(__file__).resolve().parent
 ASSETS = ROOT / 'assets' / 'news-cards'
@@ -145,6 +146,8 @@ def _summary_layout(body, title, font_path, width, sizes=(34, 32, 30), *, prefer
             stats.append((index, match[1], match[2]))
 
     candidates = []
+    if len(stats) == len(paragraphs) == 1:
+        candidates.append((paragraphs[0],))
     if len(stats) >= 2 and stats[1][0] == stats[0][0] + 1:
         start, value, first = stats[0]
         _, second_value, second = stats[1]
@@ -186,15 +189,25 @@ def _picture(photo, size, color, fade_start, opacity, *, centering=(0.60, 0.50))
     return Image.composite(Image.new('RGB', size, color), photo, fade.resize(size))
 
 
-def graphic_backdrop(theme):
+def graphic_backdrop(theme, size=SIZE):
     asset = 'cream' if theme == 'cream' else 'maroon'
     with Image.open(ASSETS / f'digest-{asset}.jpg') as image:
+        image = ImageOps.fit(image, size)
         if theme == 'black':
             return ImageOps.colorize(image.convert('L'), '#101014', '#786368')
         return image.convert('RGB')
 
 
-def render(photo, title, subtitle, date, font_path, theme):
+def check_edits(edits, headings, details):
+    for field, lines in (('title', headings), ('subtitle', details)):
+        if edits and edits.get('custom_' + field) and edits[field]:
+            if not lines or _clean(edits[field]) != ' '.join(lines):
+                raise CardError('متن کامل روی کارت جا نمی‌شود. متن کوتاه‌تر یا قلم دیگری را امتحان کن.')
+
+
+def render(photo, title, subtitle, date, font_path, theme, *, story=False, edits=None):
+    size = STORY_SIZE if story else SIZE
+    shift = size[1] - SIZE[1] - (160 if story else 0)
     dark = '#0e0e10'
     background, accent, ink, muted, rule, logo = {
         'black': (dark, '#d90b16', '#fffaf4', '#e6deda', '#514746', 'cream'),
@@ -204,8 +217,10 @@ def render(photo, title, subtitle, date, font_path, theme):
     text_rise = 56 if theme == 'black' else 0
     if photo is None:
         text_rise = 375
+    text_rise -= shift if photo is not None else shift // 2
     title_font, lines = headline_layout(title, font_path, 936, (80, 72, 64, 54), 860, prefer_single_line=True)
     summary_font, summary_lines = _summary_layout(subtitle, title, font_path, 936, prefer_single_line=True)
+    check_edits(edits, lines, summary_lines)
     title_line_height, summary_line_height = 106, 51
     summary_top = 1166 - summary_line_height * max(0, len(summary_lines) - 1) - text_rise
     last_line_y = summary_top - 44 if summary_lines else 1170 - text_rise
@@ -214,7 +229,7 @@ def render(photo, title, subtitle, date, font_path, theme):
     title_top = min((y + title_font.getbbox(line, anchor='rb', **RTL_LAYOUT)[1]
                      for line, y in title_rows), default=last_line_y)
 
-    canvas = Image.new('RGB', SIZE, background) if photo is not None else graphic_backdrop(theme)
+    canvas = Image.new('RGB', size, background) if photo is not None else graphic_backdrop(theme, size)
     fade_start, opacity = {'black': (0.30, 255), 'red': (0.47, 192), 'cream': (0.72, 118)}[theme]
     panel_top = title_top - 74
     if photo is not None:
@@ -224,9 +239,9 @@ def render(photo, title, subtitle, date, font_path, theme):
         canvas.paste(_picture(photo, photo_size, dark, fade_start, opacity, centering=(0.60, 0)), (inset, inset))
     draw = ImageDraw.Draw(canvas)
     if theme == 'black':
-        draw.rectangle((0, 1337, 1080, 1350), fill=accent)
+        draw.rectangle((0, size[1]-13, 1080, size[1]), fill=accent)
     elif theme == 'red' and photo is not None:
-        panel_size = (1080, SIZE[1] - panel_top)
+        panel_size = (1080, size[1] - panel_top)
         gradient = Image.linear_gradient('L').transpose(Image.Transpose.ROTATE_90).resize(panel_size)
         panel = ImageOps.colorize(gradient, accent, '#a50b21')
         mask = Image.new('L', panel_size)
@@ -242,13 +257,13 @@ def render(photo, title, subtitle, date, font_path, theme):
         draw.text((1008, summary_top + summary_line_height * i), _shaped(line), font=summary_font,
                   fill=muted, anchor='rt', **RTL_LAYOUT)
 
-    draw.line((72, 1222, 1008, 1222), fill=rule, width=1)
+    draw.line((72, 1222+shift, 1008, 1222+shift), fill=rule, width=1)
     with Image.open(ASSETS / f'logo-{logo}.png') as mark:
         width = 214 if theme == 'red' else 205
         mark = mark.resize((width, round(mark.height * width / mark.width)), Image.Resampling.LANCZOS)
-        canvas.paste(mark, (1008 - width, 1271 - mark.height // 2), mark)
+        canvas.paste(mark, (1008 - width, 1271 + shift - mark.height // 2), mark)
     if date:
-        draw.text((72, 1271), _shaped(date), fill=muted, font=_font(font_path, 27, 580),
+        draw.text((72, 1271+shift), _shaped(date), fill=muted, font=_font(font_path, 27, 580),
                   anchor='lm', **RTL_LAYOUT)
     output = BytesIO()
     canvas.save(output, format='JPEG', quality=94, subsampling=0)
@@ -294,11 +309,13 @@ def load_photo(item, fetch_image):
     return None
 
 
-def build_card(item, font_action, theme, fetch_image, *, preview=None):
+def build_card(item, font_action, theme, fetch_image, *, preview=None, draft=None):
     font_path = font_for_card(font_action)
     title, body, _ = card_copy.for_item(item)
     title = title or translated_text(item)[0]
     if not title or not re.search(r'[آ-غف-ی]', title):
         raise CardError('برای این خبر هنوز متن فارسی ذخیره نشده است.')
     photo = _decode_photo(preview) or load_photo(item, fetch_image)
+    if draft is not None:
+        draft.update(kind='cover', title=title, subtitle=body, theme=theme, font=font_action)
     return render(photo, title, body, publication_date(item), font_path, theme)

@@ -49,11 +49,18 @@ import names
 import discovery
 import admin_news
 import bot_update
+import diagnostics
+import editorial
+import editorial_copy
+import editorial_reports
+import card_copy
+import matchday
+from news_cards import CardError
 from sources.base import SourceBatch
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from ai.tracing import news_id_of, trace
 from sources import lfc_official, romano, twitter, outlet_rss, bluesky
-from telegram_api import Telegram, preview_photo_id
+from telegram_api import REJECTED, Telegram, preview_photo_id
 
 
 def _setup_logging():
@@ -324,7 +331,14 @@ def _process_item_internal(item, key, force=False, reply_to=None):
             trace(nid, "TRANSLATION", success=False, reason="no_text")
             return False
     else:
-        tr = translate.translate(item)
+        try:
+            tr = translate.translate(item)
+        except Exception:
+            if not DRY_RUN:
+                diagnostics.record(item, None)
+            raise
+        if not DRY_RUN:
+            diagnostics.record(item, tr)
     if not tr:
         if force:
             # لینک ادمین: ترجمه شکست خورد ولی آیتم (معمولاً مدیا) نباید گم شود —
@@ -576,6 +590,11 @@ def _process_item_internal(item, key, force=False, reply_to=None):
         status = db.STATUS_PENDING_ADMIN if config.HERMES_ENABLED else "sent_admin"
         db.set_admin_msg(key, msg.get("message_id"), status=status,
                          preview_photo_id=preview_photo_id(preview_media) or preview_photo_id(msg))
+        if not DRY_RUN and not bot_update.paused():
+            try:
+                editorial_reports.flag_preview(tg, item, key, msg.get('message_id'))
+            except Exception as exc:
+                log.debug("source comparison unavailable (%s)", type(exc).__name__)
         trace(nid, "TELEGRAM", upload="success")
 
         # متن  دیگر پیام جدا نمی‌گیرد — دکمه‌ی «📄 متن اصلی» روی همان پیش‌نمایش هست.
@@ -592,7 +611,7 @@ def _process_item_internal(item, key, force=False, reply_to=None):
     return False
 
 
-def _send_final_post(target, text, item):
+def _send_final_post(target, text, item, *, reply_to=None):
     """ارسال نسخه نهایی (کانال یا نسخه آماده گروه).
 
     برای چند ویدیو، آلبوم ویدیویی با یک کپشن مشترک روی مورد اول ارسال می‌شود؛
@@ -601,7 +620,8 @@ def _send_final_post(target, text, item):
     video = item.get("video_url")
     video_urls = [u for u in (item.get("video_urls") or []) if u]
 
-    if video and getattr(config, "ENABLE_USERBOT_VIDEOS", False):
+    if (str(target) != str(config.channel_target()) and not reply_to and video
+            and getattr(config, "ENABLE_USERBOT_VIDEOS", False)):
         try:
             import userbot_downloader
             ub = userbot_downloader.get_downloader()
@@ -618,22 +638,25 @@ def _send_final_post(target, text, item):
             log.warning("UserBot final video failed, falling back to bot: %s", e)
 
     if len(video_urls) >= 2:
-        res = tg.send_media_group(target, video_urls, caption=text, media_type="video")
+        res = tg.send_media_group(target, video_urls, caption=text, media_type="video", reply_to=reply_to)
         if res:
             return res
         log.warning("final media-group failed (%s) — falling back to single video", tg.last_error)
         video = video_urls[0]
 
     return tg.send_post(target, text,
+                        **({'require_photo': True} if item.get('require_photo') else {}),
                         image=item.get("image"),
                         images=item.get("images"),
                         video=video,
-                        thumb=item.get("video_thumb"))
+                        thumb=item.get("video_thumb"), reply_to=reply_to)
 
 
 def send_to_channel(key):
     """نسخه آماده انتشار را مستقیم روی کانال عمومی می‌فرستد.
     ادمین با این دکمه تصمیم می‌گیرد خبر مستقیم منتشر شود."""
+    if DRY_RUN or bot_update.paused():
+        return False, 'ارسال به کانال فعلاً متوقف است.'
     row = db.get(key)
     if not row:
         return False, "این خبر در دیتابیس نیست"
@@ -643,15 +666,16 @@ def send_to_channel(key):
     if source_policy.disabled_reason(item):
         return False, 'این منبع فعلاً غیرفعال است؛ انتشار متوقف شد.'
     tr = item.get("translated")
-    if not tr:
+    if not tr or tr.get('provider') == 'raw' or item.get('admin_relevance') == 'unrelated':
         return False, "ترجمه ذخیره نشده"
 
     target = config.channel_target()
-    if not target:
+    if not target or str(target) == str(config.ADMIN_CHAT_ID):
         return False, "CHANNEL_ID یا CHANNEL_USERNAME در .env تنظیم نیست"
 
     text = formatter.build_caption(item, tr)
-    images = item.get("images")
+    if not db.claim_publication(key, target):
+        return False, 'ارسال قبلاً انجام شده یا نتیجه نامشخص است. کانال را بررسی کن.'
 
     # حلقه بازخورد انسانی: تصمیم AI در برابر اقدام واقعی ادمین
     try:
@@ -665,11 +689,15 @@ def send_to_channel(key):
     except Exception as e:
         log.debug("feedback record failed: %s", e)
 
-    res = _send_final_post(target, text, item)
-    if res:
-        db.set_status(key, "published")
+    try:
+        res = _send_final_post(target, text, item)
+    except Exception:
+        res = None
+    if db.finish_publication(key, res, rejected=res is REJECTED):
         return True, "\u2705 روی کانال منتشر شد"
-    return False, "خطا در انتشار روی کانال"
+    if res is REJECTED:
+        return False, 'تلگرام ارسال را رد کرد. خبر را بررسی و دوباره تأیید کن.'
+    return False, "ارسال تأیید نشد. کانال را بررسی کن."
 
 
 def approve(key, chat_id, from_user_id=None):
@@ -772,6 +800,8 @@ def retry_pending_sends(limit=5):
     """خبرهایی که ارسال‌شان قبلاً شکست خورده دوباره امتحان می‌شوند — هیچ خبری
     به‌خاطر یک خطای موقت تلگرام گم نمی‌شود (مرحله ۸/۱۱). بعد از سقف تلاش → failed
     با خطای ذخیره‌شده (نه حذف)."""
+    if DRY_RUN or bot_update.paused():
+        return 0
     db.apply_source_policy()
     retried = 0
     for row in db.retryable_items(limit=limit):
@@ -814,6 +844,8 @@ def run_cycle(force=False):
     if bot_update.paused():
         return
     health.record_counter("cycles")
+    if not DRY_RUN and config.ADMIN_CHAT_ID:
+        matchday.remind(tg, config.ADMIN_CHAT_ID)
     maybe_prune()
     db.apply_source_policy()
     # اول تلاش‌های ناتمام قبلی، بعد خبرها
@@ -824,7 +856,7 @@ def run_cycle(force=False):
     db.ingest_batch('collected', SourceBatch(collected))
     if not force:
         news_policy.classify_queued()
-    rows = (db.queue_items(limit=max(0, config.MAX_ITEMS_PER_CYCLE - retry_attempts))
+    rows = (db.queue_items(limit=max(0, config.MAX_ITEMS_PER_CYCLE - retry_attempts), priority=matchday.priority())
             if force or config.HERMES_ENABLED or translate.providers_available() else [])
     log.info("collected %d items; claimed %d queued items", len(collected), len(rows))
     sent = retried
@@ -940,10 +972,38 @@ def _callback_problem(cq, key, action, text):
             for buttons in markup.get('inline_keyboard', [])]
     for buttons in rows:
         for button in buttons:
-            if button.get('callback_data') == f'{action}:{key}':
-                button['text'] = '⚠️ تلاش ناموفق؛ دوباره امتحان کن'
+            if button.get('callback_data') == cq.get('data'):
+                button['text'] = ('⚠️ کانال را بررسی کن' if 'کانال را بررسی' in text
+                                  else '⚠️ تلاش ناموفق؛ دوباره امتحان کن')
     rows.append([{'text': '⚠️ جزئیات خطا', 'callback_data': f'notice:{key}'}])
     tg.edit_markup(msg.get('chat', {}).get('id'), msg.get('message_id'), {'inline_keyboard': rows})
+
+
+_editor_workers = threading.BoundedSemaphore(3)
+
+
+def _run_editorial(chat_id, job, *, background):
+    @bot_update.activity
+    def run():
+        try:
+            if not bot_update.paused() and not DRY_RUN:
+                job()
+        except (ValueError, CardError) as error:
+            tg.send_message(chat_id, formatter.esc(str(error)), silent=True)
+        except Exception as error:
+            log.warning("editorial action failed (%s)", type(error).__name__)
+            tg.send_message(chat_id, 'درخواست کامل نشد. پیش‌نمایش و وضعیت کانال را بررسی کن.')
+        finally:
+            if background:
+                _editor_workers.release()
+
+    background = background and _service_mode
+    if not background:
+        run()
+    elif _editor_workers.acquire(blocking=False):
+        threading.Thread(target=run, daemon=True).start()
+    else:
+        tg.send_message(chat_id, 'سه درخواست در حال پردازش است. کمی بعد دوباره امتحان کن.', silent=True)
 
 
 @bot_update.activity
@@ -971,18 +1031,53 @@ def handle_callback(cq):
         tg.answer_callback(cid)
         return
     action, key = data.split(":", 1)
+    if action in ('s2c', 'pub', 'ed', 'cover', 'desk', 'rtr') or action.startswith(('card', 'digest')):
+        if DRY_RUN or not editorial.authorized(from_user.get('id'), chat_id):
+            tg.answer_callback(cid, editorial.DENIED)
+            return
+    if action in ('ed', 'cover', 'desk'):
+        tg.answer_callback(cid)
+        choice = key.rsplit(':', 1)[-1]
+        _run_editorial(chat_id, lambda: editorial.callback(tg, cq, action, key, _send_final_post),
+                       background=action == 'cover' or choice in (*editorial_copy.STYLES, 'build'))
+        return
     if action.startswith("digest"):
-        _handle_digest_callback(cid, chat_id, msg_id, action, key)
+        _handle_digest_callback(cid, chat_id, msg_id, action, key, from_user['id'])
         return
     if admin_news.callback(tg, cq, action, key):
         return
+    if action in ('pub', 's2c'):
+        key, _, stamp = key.partition(':')
     row = db.get(key)
     if not row:
         tg.answer_callback(cid, "این خبر دیگر در دیتابیس نیست")
         return
 
+    if action in ('pub', 's2c'):
+        item = row['payload']
+        if not item.get('translated'):
+            tg.answer_callback(cid, editorial.STALE)
+            return
+        if stamp:
+            current = stamp == admin_news.caption_stamp(item)
+        else:
+            # Legacy buttons only belong to the original review message.
+            current = not row.get('admin_msg') or str(row['admin_msg']) == str(msg_id)
+            visible = msg.get('text') or msg.get('caption')
+            if visible:
+                expected = formatter.plain(formatter.build_caption(item, item['translated']))
+                current = current and (visible == expected or visible.startswith(expected+'\n'))
+            elif item.get('preview_revised'):
+                current = False
+        if not current:
+            tg.answer_callback(cid, editorial.STALE)
+            return
+
     font_action, _, theme = action.partition("_")
     if font_action in ("cardv", "cardy"):
+        if source_policy.disabled_reason(row['payload']):
+            tg.answer_callback(cid, 'این منبع غیرفعال است.')
+            return
         if str(chat_id) != str(config.ADMIN_CHAT_ID):
             tg.answer_callback(cid, "ساخت عکس در گروه ادمین در دسترس است.")
             return
@@ -1002,7 +1097,7 @@ def handle_callback(cq):
             if photos and photo_id != row.get('preview_photo_id'):
                 db.remember_preview_photo(key, photo_id)
             threading.Thread(target=_send_news_card,
-                             args=(chat_id, msg_id, row['payload'], font_action, theme, photo_id),
+                             args=(chat_id, msg_id, row['payload'], font_action, theme, photo_id, key, from_user['id']),
                              daemon=True).start()
         else:
             tg.answer_callback(cid, "این رنگ در دسترس نیست.")
@@ -1056,13 +1151,17 @@ def handle_callback(cq):
             return
         item.pop('button_error', None)
         item["translated"] = tr
-        db.save(item, status=row["status"], admin_msg=row["admin_msg"])
         new_caption = formatter.build_admin_caption(item, tr)
-        kb = formatter.keyboard(key, config.PUBLISH_MODE)
+        kb = admin_news.review_keyboard(key, item)
         if msg.get("photo") or msg.get("video") or msg.get("document"):
-            tg.edit_caption(chat_id, msg_id, new_caption, kb)
+            updated = tg.edit_caption(chat_id, msg_id, new_caption, kb)
         else:
-            tg.edit_text(chat_id, msg_id, new_caption, kb)
+            updated = tg.edit_text(chat_id, msg_id, new_caption, kb)
+        if updated:
+            item['preview_revised'] = True
+            db.save(item, status=row["status"], admin_msg=row["admin_msg"])
+        else:
+            _callback_problem(cq, key, action, 'پیش‌نمایش تغییر نکرد. ترجمهٔ قبلی حفظ شد.')
     else:
         tg.answer_callback(cid)
 
@@ -1074,7 +1173,7 @@ def _offer_recent_digest(chat_id, msg_id, cutoff):
                     reply_markup=news_digest.recent_keyboard(cutoff), silent=True, reply_to=msg_id)
 
 
-def _handle_digest_callback(cid, chat_id, msg_id, action, key):
+def _handle_digest_callback(cid, chat_id, msg_id, action, key, owner):
     if str(chat_id) != str(config.ADMIN_CHAT_ID):
         tg.answer_callback(cid, "خلاصهٔ امروز در گروه ادمین در دسترس است.")
         return
@@ -1107,19 +1206,20 @@ def _handle_digest_callback(cid, chat_id, msg_id, action, key):
                         silent=True, reply_to=msg_id)
     elif theme in news_digest.THEMES:
         tg.answer_callback(cid, "در حال ساخت کارت خلاصه…")
-        threading.Thread(target=_send_digest, args=(chat_id, msg_id, cutoff, font_action, theme, recent),
+        threading.Thread(target=_send_digest, args=(chat_id, msg_id, cutoff, font_action, theme, recent, owner),
                          daemon=True).start()
     else:
         tg.answer_callback(cid, "این طرح در دسترس نیست.")
 
 
 @bot_update.activity
-def _send_digest(chat_id, msg_id, cutoff, font_action, theme, recent):
+def _send_digest(chat_id, msg_id, cutoff, font_action, theme, recent, owner):
     import news_cards
     import news_digest
 
     try:
-        image_bytes = news_digest.build_digest(cutoff, font_action, theme, tg.fetch_image, recent=recent,
+        draft = {}
+        image_bytes = news_digest.build_digest(cutoff, font_action, theme, tg.fetch_image, recent=recent, draft=draft,
                                               download_preview=tg.download_preview_photo)
     except news_digest.EmptyDigest:
         if recent:
@@ -1134,19 +1234,23 @@ def _send_digest(chat_id, msg_id, cutoff, font_action, theme, recent):
         log.exception("news digest render failed")
         tg.send_message(chat_id, "ساخت کارت خلاصه ناموفق بود.", silent=True, reply_to=msg_id)
         return
-    if not tg.upload_photo(chat_id, image_bytes, caption=None, filename="news-digest.jpg",
-                           silent=True, reply_to=msg_id):
+    sent = tg.upload_photo(chat_id, image_bytes, caption=None, filename="news-digest.jpg",
+                           silent=True, reply_to=msg_id)
+    if sent:
+        editorial.attach_editor(tg, owner, chat_id, draft, sent)
+    else:
         tg.send_message(chat_id, "ارسال خلاصه ناموفق بود. می‌توانی دوباره طرح را انتخاب کنی.",
                         silent=True, reply_to=msg_id)
 
 
 @bot_update.activity
-def _send_news_card(chat_id, msg_id, item, font_action, theme, photo_id=None):
+def _send_news_card(chat_id, msg_id, item, font_action, theme, photo_id, key, owner):
     import news_cards
 
     try:
         preview = tg.download_preview_photo(photo_id) if photo_id else None
-        image_bytes = news_cards.build_card(item, font_action, theme, tg.fetch_image, preview=preview)
+        draft = dict(keys=[key], photo=photo_id, snapshot=db.editorial_snapshot([item]))
+        image_bytes = news_cards.build_card(item, font_action, theme, tg.fetch_image, preview=preview, draft=draft)
     except news_cards.CardError as error:
         tg.send_message(chat_id, str(error), silent=True, reply_to=msg_id)
         return
@@ -1154,8 +1258,11 @@ def _send_news_card(chat_id, msg_id, item, font_action, theme, photo_id=None):
         log.exception("news card render failed")
         tg.send_message(chat_id, "ساخت کارت خبر ناموفق بود.", silent=True, reply_to=msg_id)
         return
-    if not tg.upload_photo(chat_id, image_bytes, caption=None, filename="news-card.jpg",
-                           silent=True, reply_to=msg_id):
+    sent = tg.upload_photo(chat_id, image_bytes, caption=None, filename="news-card.jpg",
+                           silent=True, reply_to=msg_id)
+    if sent:
+        editorial.attach_editor(tg, owner, chat_id, draft, sent)
+    else:
         tg.send_message(chat_id, "ارسال کارت ناموفق بود. می‌توانی دوباره رنگ را انتخاب کنی.",
                         silent=True, reply_to=msg_id)
 
@@ -1391,6 +1498,7 @@ def _apply_reply_edit(m):
         return True
     item = row["payload"]
     tr = item.setdefault("translated", {})
+    before = card_copy.source(item)
 
     arg_clean = arg.rstrip().split("@", 1)[0].strip().lower()
     # /edit، «ادیت» و «ویرایش» همگی یک دستورند؛ «خاموش» معادل off است.
@@ -1400,8 +1508,9 @@ def _apply_reply_edit(m):
         tr.pop("edited_html", None)
         tr.pop("edited_title_html", None)
         tr.pop("edited_body_html", None)
-        db.save(item, status=row["status"], admin_msg=row["admin_msg"])
-        _refresh_preview(row, item, tr)
+        if not _refresh_preview(row, item, tr):
+            _transient(chat_id, 'پیش‌نمایش تغییر نکرد. ویرایش قبلی حفظ شد.')
+            return True
         _transient(chat_id, "↩️ متن به ترجمه‌ی AI برگشت.")
         return True
 
@@ -1481,8 +1590,10 @@ def _apply_reply_edit(m):
         return True
     tr["edited_html"] = True
 
-    db.save(item, status=row["status"], admin_msg=row["admin_msg"])
-    _refresh_preview(row, item, tr)
+    if not _refresh_preview(row, item, tr):
+        _transient(chat_id, 'پیش‌نمایش تغییر نکرد. ویرایش ذخیره نشد.')
+        return True
+    editorial_copy.learn(row['key'], before, card_copy.source(item))
     _transient(chat_id, "\u2705 ویرایش ذخیره شد")
     return True
 
@@ -1490,15 +1601,18 @@ def _apply_reply_edit(m):
 def _refresh_preview(row, item, tr):
     """پیش‌نمایش گروه را بعد از ویرایش رفرش می‌کند."""
     cap = formatter.build_admin_caption(item, tr)
-    kb = formatter.keyboard(row["key"], config.PUBLISH_MODE)
+    kb = admin_news.review_keyboard(row["key"], item)
     try:
         if row.get("admin_msg"):
             # عکس بودن پیش‌نمایش را نمی‌دانیم — اول caption امتحان می‌شود
-            if tg.edit_caption(config.ADMIN_CHAT_ID, row["admin_msg"], cap, kb):
-                return
-            tg.edit_text(config.ADMIN_CHAT_ID, row["admin_msg"], cap, kb)
+            if (tg.edit_caption(config.ADMIN_CHAT_ID, row["admin_msg"], cap, kb)
+                    or tg.edit_text(config.ADMIN_CHAT_ID, row["admin_msg"], cap, kb)):
+                item['preview_revised'] = True
+                db.save(item, status=row['status'], admin_msg=row['admin_msg'])
+                return True
     except Exception as e:
-        log.warning("edit preview refresh failed: %s", e)
+        log.warning("edit preview refresh failed: %s", type(e).__name__)
+    return False
 
 
 def _request_restart():
@@ -1520,6 +1634,22 @@ def handle_message(m):
         tg.send_message(chat_id, "⏳ بات در حال آپدیت است؛ کمی بعد دوباره امتحان کن.", silent=True)
         return
 
+    request = text or (m.get('caption') or '').strip()
+    parts = request.split(maxsplit=1)
+    command = parts[0].split('@')[0] if parts else ''
+    args = parts[1] if len(parts) == 2 else ''
+    if not request.startswith('/') and editorial_copy.archive_request(request):
+        command, args = '/archive', request
+    if command in editorial.COMMANDS:
+        if DRY_RUN:
+            return
+        if not editorial.authorized(from_user.get('id'), chat_id):
+            tg.send_message(chat_id, editorial.DENIED, silent=True)
+            return
+        _run_editorial(chat_id, lambda: editorial.command(tg, m, command, args),
+                       background=command in ('/cover', '/archive', '/diagnose', '/digeststory'))
+        return
+
     # ✏️ ویرایش با ریپلای + /edit، ادیت یا ویرایش — بدون مهلت زمانی
     # فقط خودِ خط اول فرمان مهم است؛ «ادیتور» یا متن عادی اشتباهی فعال نمی‌شود.
     first_line = text.split("\n", 1)[0].strip().lower()
@@ -1530,8 +1660,13 @@ def handle_message(m):
         or first_command.startswith("ادیت ")
         or first_command.startswith("ویرایش ")
     )
-    if _is_admin(from_user.get("id"), chat_id) and is_edit_command:
-        _apply_reply_edit(m)
+    if is_edit_command:
+        if DRY_RUN:
+            return
+        if editorial.authorized(from_user.get("id"), chat_id):
+            _apply_reply_edit(m)
+        else:
+            tg.send_message(chat_id, editorial.DENIED, silent=True)
         return
 
     # لینک خام توییت → استخراج کامل مثل بقیه خبرها (ادمین خودش انتخابش کرده،
@@ -1629,8 +1764,8 @@ def handle_message(m):
     elif cmd == "/log":
         tg.send_message(chat_id, _tail_log())
     elif cmd == "/digest":
-        if str(chat_id) != str(config.ADMIN_CHAT_ID):
-            tg.send_message(chat_id, "خلاصهٔ امروز در گروه ادمین در دسترس است.")
+        if not editorial.authorized(from_user.get('id'), chat_id):
+            tg.send_message(chat_id, editorial.DENIED)
             return
         import news_digest
 
@@ -1680,6 +1815,12 @@ def handle_message(m):
             "/id — نمایش chat_id این گروه\n"
             "/status — وضعیت ربات\n"
             "/digest — ساخت کارت خلاصهٔ خبرهای امروز\n"
+            "/digeststory — استوری خلاصهٔ امروز\n"
+            "/cover و /desk در پاسخ به خبر — ویرایش کاور، مقایسه و بازنویسی\n"
+            "/press و /archive — مرور مطبوعات و جست‌وجوی خبر\n"
+            "/tier و /suggestions — رتبهٔ منابع و اصلاحات پیشنهادی\n"
+            "/graphic و /matchday — کارت ورزشی و پوشش مسابقه\n"
+            "/diagnose — آزمون زندهٔ ترجمه\n"
             "/sample — ارسال یک خبر نمونه برای تست\n"
             "/check — چک فوری منابع واقعی\n"
             "/health — وضعیت سرویس‌های ترجمه و منابع\n"

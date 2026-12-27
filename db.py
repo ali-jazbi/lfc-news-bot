@@ -4,6 +4,7 @@ import os
 import re
 import sqlite3
 import hashlib
+import secrets
 import threading
 import time
 from collections import defaultdict, deque
@@ -64,6 +65,18 @@ CREATE TABLE IF NOT EXISTS news_entities (
     updated_at REAL
 );
 CREATE TABLE IF NOT EXISTS pipeline_meta (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS editorial_drafts (
+    id TEXT PRIMARY KEY, version INTEGER, owner INTEGER, chat TEXT, preview INTEGER,
+    expires REAL, state TEXT, payload TEXT
+);
+CREATE TABLE IF NOT EXISTS publications (
+    news_key TEXT PRIMARY KEY, target TEXT, message_id INTEGER, sent_at REAL
+);
+CREATE TABLE IF NOT EXISTS reporter_ratings (handle TEXT PRIMARY KEY, tier INTEGER);
+CREATE TABLE IF NOT EXISTS editorial_corrections (
+    original TEXT, replacement TEXT, news_key TEXT, approved INTEGER DEFAULT 0,
+    PRIMARY KEY(original,replacement,news_key)
+);
 CREATE TABLE IF NOT EXISTS checkpoints (
     source_id TEXT, account TEXT, watermark REAL,
     PRIMARY KEY(source_id, account)
@@ -427,7 +440,7 @@ def apply_source_policy():
                           (json.dumps(item, ensure_ascii=False), status, error, row['key']))
 
 
-def queue_items(limit=5):
+def queue_items(limit=5, priority=None):
     """Claim FIFO per source/account, rotating across groups between cycles."""
     with _lock:
         apply_source_policy()
@@ -439,8 +452,10 @@ def queue_items(limit=5):
                          "COALESCE(next_retry_at,0)<=?) ORDER BY created_at,key",
                          (time.time(),)).fetchall()
         groups = defaultdict(deque)
-        for r in rows:
-            item = json.loads(r['payload'])
+        pending = [(r, json.loads(r['payload'])) for r in rows]
+        if priority:
+            pending.sort(key=lambda pair: priority(pair[1]), reverse=True)
+        for r, item in pending:
             group = str(item.get('source_id') or item.get('source') or '') + ':' + str(
                 item.get('ingest_handle') or item.get('handle') or '')
             groups[group].append((dict(r), item))
@@ -452,6 +467,8 @@ def queue_items(limit=5):
         chosen = []
         with c:
             while keys and len(chosen) < limit:
+                if priority:
+                    keys.sort(key=lambda k: priority(groups[k][0][1]), reverse=True)
                 for group in list(keys):
                     row, item = groups[group].popleft()
                     row['payload'] = item
@@ -462,6 +479,8 @@ def queue_items(limit=5):
                               "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (group,))
                     if not groups[group]:
                         keys.remove(group)
+                    if priority and any(priority(groups[k][0][1]) for k in keys):
+                        break
                     if len(chosen) >= limit:
                         break
         return chosen
@@ -573,11 +592,88 @@ def count() -> int:
         return _c().execute("SELECT COUNT(*) FROM items").fetchone()[0]
 
 
+def create_draft(owner, chat, payload):
+    token = secrets.token_hex(8)
+    now = time.time()
+    with _lock, _c() as c:
+        c.execute("DELETE FROM editorial_drafts WHERE expires<=?", (now,))
+        c.execute("DELETE FROM editorial_drafts WHERE id IN (SELECT id FROM editorial_drafts "
+                  "ORDER BY expires DESC, rowid DESC LIMIT -1 OFFSET 99)")
+        c.execute("INSERT INTO editorial_drafts VALUES (?,1,?,?,NULL,?,'draft',?)",
+                  (token, owner, str(chat), now + 86400, json.dumps(payload, ensure_ascii=False)))
+    return token
+
+
+def draft(owner, chat, *, token=None, preview=None):
+    with _lock:
+        row = _c().execute("SELECT * FROM editorial_drafts WHERE owner=? AND chat=? "
+                           "AND (id=? OR preview=?) AND expires>? AND state='draft'",
+                           (owner, str(chat), token, preview, time.time())).fetchone()
+    if row:
+        return dict(row, payload=json.loads(row['payload']))
+
+
+def revise_draft(row, payload, preview):
+    with _lock, _c() as c:
+        return c.execute("UPDATE editorial_drafts SET version=version+1,payload=?,preview=? "
+                         "WHERE id=? AND version=? AND expires>? AND state='draft'",
+                         (json.dumps(payload, ensure_ascii=False), preview, row['id'],
+                          row['version'], time.time())).rowcount == 1
+
+
+def claim_publication(key, target, draft_row=None):
+    """Only a deliberate send can acquire this claim. Never replay an uncertain delivery."""
+    with _lock, _c() as c:
+        if draft_row:
+            changed = c.execute("UPDATE editorial_drafts SET state='sending' WHERE id=? "
+                                "AND version=? AND state='draft' AND expires>?",
+                                (draft_row['id'], draft_row['version'], time.time())).rowcount
+            if not changed:
+                return False
+        if key:
+            c.execute("DELETE FROM publications WHERE news_key NOT IN (SELECT key FROM items)")
+            if not c.execute("INSERT OR IGNORE INTO publications(news_key,target) "
+                             "SELECT key,? FROM items WHERE key=? AND status IN "
+                             "('new','pending_admin','sent_admin','approved')", (str(target), key)).rowcount:
+                if draft_row:
+                    c.execute("UPDATE editorial_drafts SET state='draft' WHERE id=?", (draft_row['id'],))
+                return False
+        return True
+
+
+def finish_publication(key, result, draft_row=None, *, rejected=False):
+    first = result[0] if isinstance(result, list) and result else result
+    message_id = first.get('message_id') if isinstance(first, dict) else None
+    with _lock, _c() as c:
+        confirmed = type(message_id) is int and message_id > 0
+        if key and rejected:
+            c.execute("DELETE FROM publications WHERE news_key=? AND sent_at IS NULL", (key,))
+        elif key and confirmed:
+            c.execute("UPDATE publications SET message_id=?,sent_at=? WHERE news_key=?",
+                      (message_id, time.time(), key))
+            c.execute("UPDATE items SET status='published' WHERE key=?", (key,))
+        if draft_row:
+            c.execute("UPDATE editorial_drafts SET state=? WHERE id=?",
+                      ('draft' if rejected else 'sent' if confirmed else 'uncertain', draft_row['id']))
+    return confirmed
+
+
+def editorial_snapshot(items):
+    return hashlib.sha256(json.dumps(items, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def publication(key, target):
+    with _lock:
+        row = _c().execute("SELECT message_id FROM publications WHERE news_key=? AND target=? "
+                           "AND sent_at IS NOT NULL", (key, str(target))).fetchone()
+    return row['message_id'] if row else None
+
+
 def digest_rows(start, end):
     statuses = (STATUS_PENDING_ADMIN, 'sent_admin', STATUS_APPROVED, STATUS_PUBLISHED)
     with _lock:
         return _c().execute(
-            'SELECT payload, analysis, status, story_key, canonical_url, preview_photo_id FROM items WHERE created_at BETWEEN ? AND ? '
+            'SELECT key, created_at, payload, analysis, status, story_key, canonical_url, preview_photo_id FROM items WHERE created_at BETWEEN ? AND ? '
             'AND status IN (?, ?, ?, ?)', (start, end, *statuses),
         ).fetchall()
 

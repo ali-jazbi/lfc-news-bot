@@ -161,6 +161,8 @@ def test_channel_video_delivery_receives_clean_saved_caption(patched_main, sampl
                             'provider': 'private/model'})
     key = db.save(item, status='sent_admin')
     assert main.send_to_channel(key)[0]
-    assert calls[0]['caption'] == formatter.build_caption(item, item['translated'])
-    assert 'private/model' not in calls[0]['caption']
+    assert not calls
+    assert main.tg.sent_messages[-1] == formatter.build_caption(item, item['translated'])
+    assert 'private/model' not in main.tg.sent_messages[-1]
+    assert db.publication(key, config.CHANNEL_ID)
     assert db.get(key)['status'] == 'published'

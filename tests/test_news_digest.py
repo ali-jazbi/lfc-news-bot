@@ -1,7 +1,7 @@
 from datetime import datetime
 from io import BytesIO
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 
 from PIL import Image
 import pytest
@@ -79,7 +79,7 @@ def test_command_keeps_cutoff_through_font_and_repeatable_theme_selection(patche
     assert send.call_args.kwargs['reply_markup'] == news_digest.theme_keyboard(font_action, timestamp)
     for theme in news_digest.THEMES:
         callback(f'{font_action}_{theme}')
-        build.assert_called_with(timestamp, font_action, theme, fetch, recent=False, download_preview=tg.download_preview_photo)
+        build.assert_called_with(timestamp, font_action, theme, fetch, recent=False, download_preview=tg.download_preview_photo, draft=ANY)
     callback(f'{font_action}_cream')
     callback(f'{font_action}_photo', chat_id=-100456)
     callback(f'{font_action}_photo', key=timestamp - 86_400_000)
@@ -201,7 +201,7 @@ def test_persian_digest_offers_recent_before_the_font_and_theme_menus(patched_ma
     callback(f'digesty:r{cutoff}')
     assert send.call_args.kwargs['reply_markup'] == news_digest.theme_keyboard('digesty', cutoff, recent=True)
     callback(f'digesty_cream:r{cutoff}')
-    build.assert_called_once_with(cutoff, 'digesty', 'cream', fetch, recent=True, download_preview=tg.download_preview_photo)
+    build.assert_called_once_with(cutoff, 'digesty', 'cream', fetch, recent=True, download_preview=tg.download_preview_photo, draft=ANY)
     upload.assert_called_once()
 
 

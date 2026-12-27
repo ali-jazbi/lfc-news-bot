@@ -11,6 +11,35 @@ log = logging.getLogger("telegram")
 API_BASE = "https://api.telegram.org/bot"
 
 
+class UnconfirmedDelivery(Exception):
+    """Telegram may have accepted the public post before the transport failed."""
+
+
+class _Rejected:
+    def __bool__(self):
+        return False
+
+
+REJECTED = _Rejected()
+
+
+def _public_result(data, count=1):
+    if data.get('ok') is False and 400 <= (data.get('error_code') or 0) < 500:
+        return REJECTED
+    sent = data.get('result')
+    messages = sent if isinstance(sent, list) else [sent]
+    if (data.get('ok') is not True or len(messages) != count
+            or not all(isinstance(m, dict) and type(m.get('message_id')) is int
+                       and m['message_id'] > 0 for m in messages)):
+        raise UnconfirmedDelivery()
+    return sent
+
+
+def _public(chat_id):
+    target = config.channel_target()
+    return bool(target) and str(chat_id) == str(target)
+
+
 def preview_photo_id(messages):
     if not isinstance(messages, list):
         messages = [messages]
@@ -39,12 +68,15 @@ class Telegram:
 
     def call(self, method, **params):
         url = API_BASE + self.token + "/" + method
+        public_send = method.startswith('send') and _public(params.get('chat_id'))
         timeout = params.pop("_timeout", 60)
         params = {k: v for k, v in params.items() if v is not None}
         for attempt in range(3):
             try:
                 r = self.s.post(url, json=params, timeout=timeout)
                 data = r.json()
+                if public_send:
+                    return _public_result(data, len(params['media']) if method == 'sendMediaGroup' else 1)
                 if data.get("ok"):
                     return data["result"]
                 if data.get("error_code") == 429:
@@ -78,6 +110,8 @@ class Telegram:
                 self.last_error = data.get("description") or str(data)
                 return None
             except Exception as e:
+                if public_send:
+                    raise UnconfirmedDelivery() from None
                 wait = 2 * (attempt + 1)
                 if method == "getUpdates" and "Read timed out" in str(e):
                     log.debug("telegram getUpdates timeout (%s/3) — sleeping %ss", attempt + 1, wait)
@@ -106,7 +140,9 @@ class Telegram:
                                    reply_markup=reply_markup if index == 0 else None,
                                    reply_to_message_id=reply_to if index == 0 else first.get('message_id'))
                 if not result:
-                    return None
+                    if first and _public(chat_id):
+                        raise UnconfirmedDelivery()
+                    return result
                 first = first or result
             return first
         return self.call(
@@ -136,13 +172,17 @@ class Telegram:
             r = self.s.post(url, data=data,
                             files={"photo": (filename, image_bytes)}, timeout=90)
             res = r.json()
+            if _public(chat_id):
+                return _public_result(res)
             if res.get("ok"):
                 return res["result"]
             log.error("telegram upload_photo failed: %s", res.get("description"))
             self.last_error = res.get("description") or str(res)
         except Exception as e:
-            log.warning("telegram upload_photo error: %s", e)
-            self.last_error = str(e)
+            if _public(chat_id):
+                raise UnconfirmedDelivery() from None
+            log.warning("telegram upload_photo error: %s", type(e).__name__)
+            self.last_error = type(e).__name__
         return None
 
     def download_preview_photo(self, file_id):
@@ -207,7 +247,7 @@ class Telegram:
             if blob:
                 return self.upload_photo(chat_id, blob, caption, reply_markup, silent,
                                          reply_to=reply_to)
-        return None
+        return res
 
     def fetch_video(self, video_url):
         """دانلود ویدیو فقط وقتی تلگرام نتواند URL را مستقیم بگیرد."""
@@ -269,13 +309,17 @@ class Telegram:
             r = self.s.post(url, data=data,
                             files={"video": (filename, video_bytes)}, timeout=300)
             res = r.json()
+            if _public(chat_id):
+                return _public_result(res)
             if res.get("ok"):
                 return res["result"]
             log.error("telegram upload_video failed: %s", res.get("description"))
             self.last_error = res.get("description") or str(res)
         except Exception as e:
-            log.warning("telegram upload_video error: %s", e)
-            self.last_error = str(e)
+            if _public(chat_id):
+                raise UnconfirmedDelivery() from None
+            log.warning("telegram upload_video error: %s", type(e).__name__)
+            self.last_error = type(e).__name__
         return None
 
     def send_video(self, chat_id, video_url, caption=None, reply_markup=None,
@@ -304,10 +348,10 @@ class Telegram:
             if blob:
                 return self.upload_video(chat_id, blob, caption, reply_markup, silent,
                                          reply_to=reply_to)
-        return None
+        return res
 
     def send_media_group(self, chat_id, image_urls, caption=None, silent=False,
-                        media_type="photo"):
+                        media_type="photo", reply_to=None):
         """چند عکس/ویدیو را یکجا به صورت آلبوم می‌فرستد (2 تا 10 مورد).
 
         برای ویدیوها، media_type='video' و caption فقط روی مورد اول می‌آید
@@ -325,6 +369,8 @@ class Telegram:
             for part in parts[1:]:
                 if not self.send_message(chat_id, part, silent=silent,
                                          reply_to=result[0].get('message_id')):
+                    if _public(chat_id):
+                        raise UnconfirmedDelivery()
                     return None
             return result
 
@@ -340,6 +386,7 @@ class Telegram:
             "sendMediaGroup",
             chat_id=chat_id,
             media=media,
+            reply_to_message_id=reply_to,
             disable_notification=silent,
         )
         if res:
@@ -372,23 +419,40 @@ class Telegram:
         url = API_BASE + self.token + "/sendMediaGroup"
         data = {"chat_id": str(chat_id), "media": json.dumps(media2),
                 "disable_notification": "true" if silent else "false"}
+        if reply_to:
+            data["reply_to_message_id"] = str(reply_to)
         try:
             r = self.s.post(url, data=data, files=files, timeout=120)
             resj = r.json()
+            if _public(chat_id):
+                result = _public_result(resj, len(urls))
+                return finish(result) if result else result
             if resj.get("ok"):
                 return finish(resj["result"])
             log.error("sendMediaGroup (manual upload) also failed: %s", resj.get("description"))
             self.last_error = resj.get("description") or str(resj)
         except Exception as e:
-            log.warning("sendMediaGroup manual upload error: %s", e)
-            self.last_error = str(e)
+            if _public(chat_id):
+                raise UnconfirmedDelivery() from None
+            log.warning("sendMediaGroup manual upload error: %s", type(e).__name__)
+            self.last_error = type(e).__name__
         return None
 
     def send_post(self, chat_id, text, image=None, images=None, video=None, thumb=None,
-                  reply_markup=None, silent=False, reply_to=None):
+                  reply_markup=None, silent=False, reply_to=None, require_photo=False):
         """اگر ویدیو بود sendVideo می‌فرستد؛ اگر ≤۲ عکس داشت و دکمه‌ای در کار
         نبود آلبوم؛ ورنه طبق رفتار قدیمی: یک عکس + متن (یا فقط متن)."""
         imgs = [u for u in (images or []) if u]
+
+        if require_photo:
+            from telegram_text import split_html
+            parts = split_html(text, limit=1000) if text else ['']
+            first = self.send_photo(chat_id, image, parts[0], silent=silent, reply_to=reply_to)
+            if first:
+                for part in parts[1:]:
+                    if not self.send_message(chat_id, part, silent=silent, reply_to=first['message_id']):
+                        raise UnconfirmedDelivery()
+            return first
 
         if video:
             from telegram_text import split_html
@@ -399,6 +463,8 @@ class Telegram:
                 for part in parts[1:]:
                     if not self.send_message(chat_id, part, silent=silent,
                                              reply_to=res.get('message_id')):
+                        if _public(chat_id):
+                            raise UnconfirmedDelivery()
                         return None
                 return res
             log.warning("video send failed (%s) — continuing with poster/photo", self.last_error)
@@ -408,11 +474,8 @@ class Telegram:
                 image = imgs[0]
 
         if len(imgs) >= 2 and not reply_markup:
-            caption = text if len(text) <= 1024 else None
-            res = self.send_media_group(chat_id, imgs, caption=caption, silent=silent)
+            res = self.send_media_group(chat_id, imgs, caption=text, silent=silent, reply_to=reply_to)
             if res:
-                if caption is None:
-                    self.send_message(chat_id, text, silent=silent)
                 return res
             log.warning("album failed (%s) — continuing with a single photo", self.last_error)
 
@@ -426,11 +489,13 @@ class Telegram:
                 return res
             log.warning("send with photo failed (%s) — text only will be sent", self.last_error)
         elif image:
-            sent_photo = self.send_photo(chat_id, image, "", None, silent)
+            sent_photo = self.send_photo(chat_id, image, "", None, silent, reply_to=reply_to)
             if not sent_photo:
                 log.warning("separate photo send failed (%s)", self.last_error)
             else:
                 message = self.send_message(chat_id, text, reply_markup, silent=silent, reply_to=reply_to)
+                if not message and _public(chat_id):
+                    raise UnconfirmedDelivery()
                 if isinstance(message, dict):
                     message['preview_photo_id'] = preview_photo_id(sent_photo)
                 return message

@@ -112,7 +112,7 @@ def test_callback_is_acknowledged_before_publish_work(patched_main, sample_item,
     import config
     import db
     import main
-    monkeypatch.setattr(config, "ADMIN_USER_IDS", [])
+    monkeypatch.setattr(config, "ADMIN_USER_IDS", [1])
     events = []
     monkeypatch.setattr(main.tg, "answer_callback",
                         lambda *a, **k: events.append("ack") or True)

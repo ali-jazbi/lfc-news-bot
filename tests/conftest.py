@@ -166,7 +166,7 @@ class FakeTelegram:
         return r
 
     def send_post(self, chat_id, text, image=None, images=None, video=None,
-                  thumb=None, reply_markup=None, silent=False, reply_to=None):
+                  thumb=None, reply_markup=None, silent=False, reply_to=None, require_photo=False):
         self.calls.append(("send_post", chat_id, text, video))
         self.sent_messages.append(text)
         r = self._maybe_fail()
@@ -185,7 +185,7 @@ class FakeTelegram:
         return self._maybe_fail()
 
     def send_media_group(self, chat_id, image_urls, caption=None, silent=False,
-                        media_type="photo"):
+                        media_type="photo", reply_to=None):
         self.calls.append(("send_media_group", chat_id, len(image_urls), media_type, caption))
         return self._maybe_fail()
 
@@ -229,6 +229,10 @@ def patched_main(monkeypatch, tmp_db, fake_tg):
     """main را با فیک تلگرام و ترجمه فیک آماده می‌کند (بدون شبکه)."""
     import main
     monkeypatch.setattr(main, "tg", fake_tg)
+    if not config.ADMIN_CHAT_ID:
+        monkeypatch.setattr(config, "ADMIN_CHAT_ID", "-100")
+    if not config.ADMIN_USER_IDS:
+        monkeypatch.setattr(config, "ADMIN_USER_IDS", [1])
 
     def _fake_translate(item):
         return {

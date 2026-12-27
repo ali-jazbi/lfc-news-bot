@@ -1,6 +1,6 @@
 from io import BytesIO
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 
 from PIL import Image
 import pytest
@@ -62,7 +62,7 @@ def test_each_font_opens_its_own_theme_menu_and_can_render_twice(
     callback(f'{font_action}_cream', chat_id=-100456)
     assert upload.call_count == 2
     upload.assert_called_with(chat, b'card', caption=None, filename='news-card.jpg', silent=True, reply_to=12)
-    build.assert_called_with(before['payload'], font_action, 'red', fetch, preview=None)
+    build.assert_called_with(before['payload'], font_action, 'red', fetch, preview=None, draft=ANY)
     assert db.get(key) == before
 
     db.set_admin_msg(key, 12, status='sent_admin')
@@ -75,7 +75,7 @@ def test_each_font_opens_its_own_theme_menu_and_can_render_twice(
                                   {'file_id': 'large', 'width': 1080, 'height': 900}]}}})
     download.assert_called_once_with('large')
     assert db.get(key)['preview_photo_id'] == 'large'
-    build.assert_called_with(before['payload'], font_action, 'black', fetch, preview=b'cached photo')
+    build.assert_called_with(before['payload'], font_action, 'black', fetch, preview=b'cached photo', draft=ANY)
 
 
 def test_telegram_preview_renders_with_unreachable_source(monkeypatch):

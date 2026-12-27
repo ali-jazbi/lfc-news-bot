@@ -39,3 +39,6 @@ node_modules/
 
 # graphify extraction cache
 /graphify-out/cache/
+
+# Machine-local BMAD runtime and rendered workflow snapshots
+/_bmad/

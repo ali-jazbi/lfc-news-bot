@@ -10,7 +10,7 @@ import formatter
 
 def query(key, action, markup=None, **media):
     return {'id': 'callback', 'data': action + ':' + key, 'from': {'id': 1},
-            'message': {'message_id': 12, 'chat': {'id': -1}, 'reply_markup': markup, **media}}
+            'message': {'message_id': 12, 'chat': {'id': -100}, 'reply_markup': markup, **media}}
 
 
 def save_news(item, **payload):
