@@ -14,6 +14,7 @@ import editorial_copy as copy
 import editorial_reports as reports
 import formatter
 import matchday
+import sports_flow
 import news_cards
 import source_policy
 import sports_cards
@@ -82,7 +83,12 @@ def keyboard(row, payload):
 
     kind = payload['kind']
     rows = []
-    if kind == 'press':
+    if kind == 'sports_form':
+        options = [('sport_' + key, label) for key, label in payload['options'].items()]
+        rows = [buttons(options[i:i+2]) for i in range(0, len(options), 2)]
+        if payload.get('action'):
+            rows.append(buttons([('sport_back', 'بازگشت به فهرست')]))
+    elif kind == 'press':
         chosen = payload['sections']
         rows = [buttons([(sec, ('✓ ' if sec in chosen else '')+title)]) for sec,title in copy.SECTIONS.items()]
         rows.append(buttons([('build', 'ساخت پیش‌نویس')]))
@@ -108,6 +114,8 @@ def keyboard(row, payload):
             rows.append(buttons([('publish', 'انتشار در کانال')]))
             if payload.get('parent'):
                 rows.append(buttons([('reply', 'انتشار در پاسخ به پست قبلی')]))
+        if 'fixture' in payload and kind in ('graphic', 'match'):
+            rows.append(buttons([('next_event', 'گزارش بعدی بازی')]))
     return {'inline_keyboard': rows}
 
 
@@ -189,6 +197,62 @@ def publish(tg, row, reply, send):
     tg.edit_markup(row['chat'], row['preview'], {'inline_keyboard': []})
 
 
+def sports_reply(m):
+    reply = m.get('reply_to_message') or {}
+    if not reply.get('message_id'):
+        return False
+    markup = reply.get('reply_markup') or {}
+    if any(':sport_' in button.get('callback_data', '') for line in markup.get('inline_keyboard', [])
+           for button in line):
+        return True
+    owner, chat = m.get('from', {}).get('id'), m.get('chat', {}).get('id')
+    if authorized(owner, chat):
+        row = db.draft(owner, chat, preview=reply['message_id'])
+        return row and row['payload']['kind'] == 'sports_form'
+    return False
+
+
+def sports_step(tg, row, choice):
+    payload = row['payload']
+    owner, chat = row['owner'], row['chat']
+    validate(payload)
+    sports_flow.check(payload)
+    if choice != 'back' and choice not in payload['options']:
+        raise ValueError(STALE)
+    current = None
+    if choice == 'stop':
+        if not db.revise_draft(row, dict(kind='closed', keys=[]), row['preview']):
+            raise ValueError(STALE)
+        matchday.save({})
+        tg.send_message(chat, 'پوشش بازی تمام شد.')
+        return
+    if choice == 'reactions':
+        current_match = matchday.state()
+        payload = copy.roundup('', match=current_match)
+        payload['fixture'] = matchday.identity(current_match)
+    elif choice == 'confirm':
+        action = payload['action']
+        data = dict(payload['data'], verified=True)
+        if action == 'transfer':
+            data['official'] = True
+        if payload['mode'] == 'matchday':
+            if action in ('homegoal', 'awaygoal'):
+                action = 'goal'
+            current, result = matchday.advance(action, data)
+        else:
+            result = dict(kind='graphic', template=action, keys=[], data=data)
+        if payload.get('photo'):
+            result['photo'] = payload['photo']
+        for key in ('keys', 'snapshot', 'target'):
+            result[key] = payload[key]
+        payload = result
+    else:
+        payload = sports_flow.select(payload, choice)
+    preview(tg, owner, chat, payload, row)
+    if current:
+        matchday.save(current)
+
+
 def callback(tg, cq, action, args, send):
     chat = cq['message']['chat']['id']
     owner = cq['from']['id']
@@ -203,6 +267,12 @@ def callback(tg, cq, action, args, send):
         raise ValueError(STALE)
     payload = row['payload']
     kind = payload['kind']
+    if kind == 'sports_form':
+        if not choice.startswith('sport_'):
+            raise ValueError(STALE)
+        return sports_step(tg, row, choice[6:])
+    if choice == 'next_event' and 'fixture' in payload and kind in ('graphic', 'match'):
+        return preview(tg, owner, chat, sports_flow.menu('matchday'))
     if choice in ('publish', 'reply'):
         publish(tg, row, choice == 'reply', send)
         return
@@ -272,7 +342,12 @@ def command(tg, m, cmd, args):
             preview(tg, owner, chat, dict(kind='proposal', keys=[], id=s['id'],
                                           text=f"جایگزینی «{s['original']}» با «{s['replacement']}»"))
         return
-    if cmd == '/matchday' and args == 'reactions':
+    if cmd == 'sports_reply':
+        row = db.draft(owner, chat, preview=reply)
+        if not row or row['payload']['kind'] != 'sports_form':
+            raise ValueError(STALE)
+        payload = sports_flow.receive(row['payload'], args, preview_photo_id(m))
+    elif cmd == '/matchday' and args in ('reactions', 'جمع‌بندی واکنش‌ها', 'واکنش‌ها'):
         current_match = matchday.state()
         if not current_match or current_match['phase'] < 6:
             raise ValueError('ابتدا نتیجهٔ نهایی را ثبت کن.')
@@ -295,15 +370,20 @@ def command(tg, m, cmd, args):
         cover_editor.edit(payload, cmd[1:], preview_photo_id(m) if cmd == '/photo' else args)
     elif cmd in ('/graphic', '/matchday'):
         parts = args.split(maxsplit=1)
-        if cmd == '/matchday' and args in ('','off'):
-            if args == 'off':
-                matchday.save({})
+        if cmd == '/matchday' and args == 'off':
+            matchday.save({})
             tg.send_message(chat, matchday.status())
             return
-        if len(parts) != 2:
-            if cmd == '/matchday':
-                raise ValueError(matchday.status())
-            raise ValueError('نام الگو و داده‌های JSON را بفرست.\n' + '، '.join(sports_cards.TEMPLATES))
+        if len(parts) != 2 or not parts[1].startswith('{'):
+            item = db.get_by_admin_msg(reply)
+            if item:
+                key = item['key']
+                payload = sports_flow.menu(cmd[1:], source(key)['payload']['url'], [key])
+            else:
+                payload = sports_flow.menu(cmd[1:])
+            if args:
+                payload = sports_flow.shortcut(payload, args, preview_photo_id(m))
+            return preview(tg, owner, chat, payload)
         try:
             data = json.loads(parts[1])
         except (ValueError, RecursionError):

@@ -1,10 +1,9 @@
 """Structured, admin-verified match graphics using the bot's existing type and artwork."""
 
 from datetime import datetime
-from io import BytesIO
 import re
 
-from PIL import Image, ImageDraw, ImageOps
+from sports_art import draw_poster
 
 import editorial_reports
 import news_cards as cards
@@ -55,11 +54,23 @@ def verify(data, *, predicted=False):
         raise ValueError('داده‌ها را به شکل یک شیء JSON بفرست.')
     if not predicted and data.get('verified') is not True:
         raise ValueError('ابتدا داده‌ها را بررسی و تأیید کن.')
+    verify_source(data)
+
+
+def verify_source(data):
+    if data.get('source') in (None, ''):
+        return
     source = {'url': data.get('source')}
     if isinstance(source['url'], str):
         source['source_id'] = source_policy.core_url(source['url'])
     if not isinstance(source['url'], str) or not editorial_reports.link(source) or source_policy.disabled_reason(source):
         raise ValueError('پیوند منبع معتبر و فعال را وارد کن.')
+
+
+def source_suffix(data):
+    if not data.get('source'):
+        return ''
+    return '\n\n' + editorial_reports.link({'url': data['source']}, 'منبع')
 
 
 def score(value):
@@ -131,7 +142,7 @@ def lines(kind, data):
                        for row in records(data, 'injuries')]
     if kind == 'transfer':
         if data.get('official') is not True:
-            raise ValueError('برای اعلام انتقال، پیوند اطلاعیهٔ رسمی و تأیید آن لازم است.')
+            raise ValueError('برای اعلام انتقال، اطلاعیهٔ رسمی را تأیید کن.')
         if data.get('action') == 'renew':
             return 'تمدید قرارداد', require(data, 'player', 'club', 'until')
         name, origin, club = require(data, 'player', 'from', 'to')
@@ -144,82 +155,5 @@ def lines(kind, data):
 
 def render(kind, data, font='cardv', theme='red', *, story=False, badges=None, photo=None):
     title, rows = lines(kind, data)
-    path = cards.font_for_card(font)
-    size = cards.STORY_SIZE if story else cards.SIZE
-    canvas = cards.graphic_backdrop(theme, size)
-    draw = ImageDraw.Draw(canvas)
-    ink, accent, field, logo = {
-        'black': ('#fffafa', '#ffc0b6', '#181720', 'cream'),
-        'cream': ('#24191b', '#a3132b', '#f8efe5', 'red'),
-        'red': ('#fffafa', '#ffc6b3', '#401526', 'cream'),
-    }[theme]
-    top, end = (245, 1590) if story else (104, 1130)
-
-    def text(x, y, value, width, color, maximum, *, wrap=False):
-        value = cards._clean(value)
-        for size in range(maximum, 21, -3):
-            f = cards._font(path, size, 820 if maximum > 50 else 640)
-            parts = cards._title_lines(value, f, width) if wrap else [value]
-            if parts and all(f.getlength(cards._shaped(p), **cards.RTL_LAYOUT) <= width for p in parts):
-                for i, p in enumerate(parts):
-                    draw.text((x, y + round((i-(len(parts)-1)/2)*size*1.45)), cards._shaped(p),
-                              font=f, fill=color, anchor='mm', **cards.RTL_LAYOUT)
-                return
-        raise ValueError('این متن روی کارت جا نمی‌شود. متن کوتاه‌تری وارد کن.')
-
-    text(540, top, title, 935, ink, 77)
-    draw.line((72, top+94, 1008, top+94), fill=accent, width=3)
-    start = top + 140
-    middle = (start+end)//2
-    if kind == 'quote' and photo is not None:
-        h = (end-start)//2
-        canvas.paste(cards._picture(photo, (936,h), field, .65, 180, centering=(.5,0)), (72,start))
-        text(540, middle+155, rows[0], 920, ink, 56, wrap=True)
-        text(540, end-65, rows[1], 900, accent, 43)
-    elif kind == 'xi':
-        draw.rectangle((60, start, 1020, end), fill=field, outline=accent, width=3)
-        draw.line((60, middle, 1020, middle), fill=accent, width=2)
-        draw.ellipse((455, middle-85, 625, middle+85), outline=accent, width=2)
-        for edge, direction in ((start,1),(end,-1)):
-            draw.rectangle((342, min(edge, edge+direction*108), 738, max(edge, edge+direction*108)),
-                           outline=accent, width=2)
-        bands = [1, *data['formation']]
-        index = 0
-        for i, count in enumerate(bands):
-            y = end - round((i+.5)*(end-start)/len(bands))
-            for j in range(count):
-                x = round(60 + (j+.5)*960/count)
-                draw.ellipse((x-13,y-32,x+13,y-6),fill=accent)
-                draw.rectangle((x-91,y+3,x+91,y+54), fill=field)
-                text(x, y+28, rows[index], 178, ink, 35)
-                index += 1
-    elif kind == 'fixture':
-        for i, x in enumerate((790,290)):
-            if badges:
-                badge = ImageOps.contain(badges[i], (230,230))
-                canvas.paste(badge,(x-badge.width//2,middle-130-badge.height//2))
-            else:
-                draw.polygon([(x-102,middle-235),(x+102,middle-235),(x+92,middle-75),
-                              (x,middle-8),(x-92,middle-75)], fill=field, outline=accent, width=5)
-                text(x, middle-137, ''.join(w[0] for w in rows[i].split()[:3]), 172, ink, 86)
-            text(x, middle+65, rows[i], 430, ink, 61, wrap=True)
-        text(540, middle-128, 'مقابل', 180, accent, 39)
-        text(540, middle+235, rows[2], 920, ink, 48)
-        if len(rows) > 3:
-            text(540, middle+350, '  |  '.join(rows[3:]), 920, accent, 42, wrap=True)
-    else:
-        step = (end-start)/len(rows)
-        for i, line in enumerate(rows):
-            y = int(start+(i+.5)*step)
-            if i:
-                draw.line((125, int(y-step/2), 955, int(y-step/2)), fill=accent)
-            text(540, y, line, 900, ink if not i or kind in ('next','injuries') else accent,
-                 72 if len(rows) <= 3 else min(52, int(step*.5)), wrap=len(rows) <= 3)
-    with Image.open(cards.ASSETS / f'logo-{logo}.png') as mark:
-        mark.thumbnail((242,95))
-        canvas.paste(mark, (1000-mark.width, end+105-mark.height//2), mark)
     date = cards.format_jalali(datetime.now(cards.TEHRAN).date())
-    text(230, end+105, date, 330, ink, 32)
-    output = BytesIO()
-    canvas.save(output, format='JPEG', quality=94, subsampling=0)
-    return output.getvalue()
+    return draw_poster(kind, title, rows, data, font, theme, story, badges, photo, date)

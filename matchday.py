@@ -1,4 +1,4 @@
-"""Opt-in match state. Only explicit, sourced admin input can change a score."""
+"""Opt-in match state. Only confirmed admin input can change a score."""
 
 import json
 import re
@@ -7,7 +7,6 @@ import time
 
 import db
 import digest_topics
-import editorial_reports
 import formatter
 import sports_cards as cards
 
@@ -61,7 +60,7 @@ def remind(tg, chat):
     current = state()
     if (current and current['phase'] < 2 and not current.get('reminded')
             and 0 <= current['kickoff']-time.time() <= 3600):
-        sent = tg.send_message(chat, 'زمان بررسی ترکیب است. یازده بازیکن را با منبع تأییدشده در /matchday lineup بفرست.')
+        sent = tg.send_message(chat, 'وقت بررسی ترکیب است. «روز بازی» را بفرست و «ترکیب رسمی» را بزن.')
         if sent and state() == current:
             save(dict(current, reminded=True))
 
@@ -69,7 +68,7 @@ def remind(tg, chat):
 def status():
     current = state()
     if not current:
-        return 'برای شروع، /matchday start و اطلاعات بازی را بفرست.'
+        return 'برای شروع دوباره «روز بازی» را بفرست.'
     return (' مقابل '.join(map(formatter.esc, current['teams'])) + '\n' + cards.local(current['date']) +
             '\nآخرین مرحله ' + current['last'] + '\n/matchday predicted · lineup · goal · change · event · half · final · reaction · reactions · off')
 
@@ -143,7 +142,7 @@ def advance(action, data):
             cards.lines(template, data)
             payload = dict(kind='graphic', template=template, data=data, keys=[])
         else:
-            payload = {'kind': 'match', 'text': formatter.esc(signature)+'\n\n'+editorial_reports.link({'url': data['source']}, 'منبع'),
+            payload = {'kind': 'match', 'text': formatter.esc(signature) + cards.source_suffix(data),
                        'data': data, 'keys': []}
     current['phase'] = PHASES.get(action, 5 if current.get('phase', 0) >= 4 else 3)
     current['last'] = action

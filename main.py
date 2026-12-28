@@ -53,6 +53,7 @@ import diagnostics
 import editorial
 import editorial_copy
 import editorial_reports
+import persian_commands
 import card_copy
 import matchday
 from news_cards import CardError
@@ -1626,6 +1627,12 @@ def handle_message(m):
     chat_id = m.get("chat", {}).get("id")
     from_user = m.get("from", {})
 
+    raw = text or (m.get('caption') or '').strip()
+    form_reply = bool(raw and not raw.startswith('/') and editorial.sports_reply(m))
+    request = raw if form_reply else persian_commands.resolve(raw)
+    if text and request != text:
+        text = request
+        m = dict(m, text=text)
     cmd = text.split()[0].split("@")[0] if text.startswith("/") else ""
     if cmd == "/update":
         bot_update.request(tg, m, _request_restart, dry_run=DRY_RUN, service_mode=_service_mode)
@@ -1634,13 +1641,14 @@ def handle_message(m):
         tg.send_message(chat_id, "⏳ بات در حال آپدیت است؛ کمی بعد دوباره امتحان کن.", silent=True)
         return
 
-    request = text or (m.get('caption') or '').strip()
     parts = request.split(maxsplit=1)
     command = parts[0].split('@')[0] if parts else ''
     args = parts[1] if len(parts) == 2 else ''
-    if not request.startswith('/') and editorial_copy.archive_request(request):
+    if form_reply:
+        command, args = 'sports_reply', raw
+    elif not request.startswith('/') and editorial_copy.archive_request(request):
         command, args = '/archive', request
-    if command in editorial.COMMANDS:
+    if form_reply or command in editorial.COMMANDS:
         if DRY_RUN:
             return
         if not editorial.authorized(from_user.get('id'), chat_id):
@@ -1800,7 +1808,10 @@ def handle_message(m):
     elif cmd in ("/start", "/help"):
         tg.send_message(
             chat_id,
-            "دستورات:\n"
+            "فارسی هم می‌توانی بنویسی.\n"
+            "«گرافیک» برای ساخت کارت و «روز بازی» برای پوشش مسابقه.\n"
+            "«کاور» یا «میز خبر» را در پاسخ به خبر بفرست.\n"
+            "راهنما · وضعیت · سلامت · صف · منابع · خلاصه امروز · استوری اخیر\n\n"
             '/queue [pending|review|failed|rejected|grouped|all] — صف تعاملی\n'
             '/queue relevance — تأیید ارتباط خبرهای مبهم\n'
             '/missed — بررسی و بازیابی خبرهای جاافتاده\n'

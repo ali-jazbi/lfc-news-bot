@@ -81,7 +81,7 @@ def render(payload, items, tg):
                 raise ValueError('نشان‌های تیم در دسترس نیستند.')
         title, rows = sports_cards.lines(payload['template'], data)
         payload['text'] = (f'<b>{formatter.esc(title)}</b>\n' + formatter.esc('\n'.join(rows))
-                           + '\n\n' + editorial_reports.link({'url': data['source']}, 'منبع'))
+                           + sports_cards.source_suffix(data))
         photo = None
         if payload.get('photo'):
             photo = cards._decode_photo(tg.download_preview_photo(payload['photo']))
