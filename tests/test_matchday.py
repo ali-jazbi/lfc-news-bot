@@ -124,7 +124,7 @@ def test_matchday_draft_must_still_describe_the_active_match(change, patched_mai
     current, payload = matchday.advance('goal', event)
     matchday.save(current)
     editorial.preview(patched_main.tg, 1, -100, payload)
-    row = db.draft(1,-100,preview=2)
+    row = db.draft(-100,preview=2)
     if change == 'off':
         matchday.save({})
     elif change == 'expired':

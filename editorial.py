@@ -69,7 +69,7 @@ def attach_editor(tg, owner, chat, payload, sent):
         return  # A standalone card from an unavailable source is still usable offline.
     payload['image_only'] = True
     token = db.create_draft(owner, chat, payload)
-    row = db.draft(owner, chat, token=token)
+    row = db.draft(chat, token=token)
     if row and db.revise_draft(row, payload, sent['message_id']):
         tg.edit_markup(chat, sent['message_id'], keyboard(row, payload))
 
@@ -125,7 +125,7 @@ def preview(tg, owner, chat, payload, row=None):
     blob = cover_editor.render(payload, items, tg) if kind in VISUAL else None
     if row is None:
         token = db.create_draft(owner, chat, payload)
-        row = db.draft(owner, chat, token=token)
+        row = db.draft(chat, token=token)
     if not row or bot_update.paused():
         raise ValueError(STALE)
     kb = keyboard(row, payload)
@@ -206,7 +206,7 @@ def sports_reply(m):
         return True
     owner, chat = m.get('from', {}).get('id'), m.get('chat', {}).get('id')
     if authorized(owner, chat):
-        row = db.draft(owner, chat, preview=reply['message_id'])
+        row = db.draft(chat, preview=reply['message_id'])
         return row and row['payload']['kind'] == 'sports_form'
     return False
 
@@ -261,7 +261,7 @@ def callback(tg, cq, action, args, send):
         return
     token, _, rest = args.partition(':')
     version, _, choice = rest.partition(':')
-    row = db.draft(owner, chat, token=token)
+    row = db.draft(chat, token=token)
     if not row or str(row['version']) != version or mid != row['preview']:
         raise ValueError(STALE)
     payload = row['payload']
@@ -342,7 +342,7 @@ def command(tg, m, cmd, args):
                                           text=f"جایگزینی «{s['original']}» با «{s['replacement']}»"))
         return
     if cmd == 'sports_reply':
-        row = db.draft(owner, chat, preview=reply)
+        row = db.draft(chat, preview=reply)
         if not row or row['payload']['kind'] != 'sports_form':
             raise ValueError(STALE)
         payload = sports_flow.receive(row['payload'], args, preview_photo_id(m))
@@ -362,7 +362,7 @@ def command(tg, m, cmd, args):
     elif cmd == '/digeststory':
         payload = cover_editor.digest(time.time_ns()//1_000_000, recent=args == 'recent')
     elif cmd in ('/photo', '/title', '/subtitle'):
-        row = db.draft(owner, chat, preview=reply)
+        row = db.draft(chat, preview=reply)
         if not row:
             raise ValueError(STALE)
         payload = row['payload']

@@ -37,48 +37,50 @@ def desk(patched_main, monkeypatch, offline_card_copy):
     return patched_main
 
 
-def command(desk, text, reply=None, **kwargs):
-    desk.handle_message(dict({'chat': {'id': -100}, 'from': {'id': 1}, 'text': text,
+def command(desk, text, reply=None, user=1, **kwargs):
+    desk.handle_message(dict({'chat': {'id': -100}, 'from': {'id': user}, 'text': text,
                               'reply_to_message': {'message_id': reply}}, **kwargs))
 
 
 def click(desk, mid, choice, *, owner=1, chat=-100, token=None):
     if not token:
-        row = db.draft(1, -100, preview=mid)
+        row = db.draft(-100, preview=mid)
         token = f"ed:{row['id']}:{row['version']}:{choice}"
     desk.handle_callback({'message': {'message_id': mid, 'chat': {'id': chat}},
                           'from': {'id': owner}, 'data': token, 'id': 'cq'})
 
 
-def test_isolation_versions_and_channel_receipt(desk, monkeypatch):
+def test_shared_cover_versions_and_channel_receipt(desk):
     key = save(1)
     original = db.get(key)
     command(desk, '/cover', 101)
-    first = db.draft(1,-100,preview=501)
+    first = db.draft(-100,preview=501)
     assert first
     action = f"ed:{first['id']}:2:publish"
-    click(desk, 501, 'publish', owner=2, token=action)
     click(desk, 501, 'publish', chat=-200, token=action)
-    click(desk, 501, 'publish', owner=3, token=action)
-    command(desk, '/title تیتر تازه', 501)
+    click(desk, 500, 'publish', owner=3, token=action)
+    command(desk, '/title تیتر تازه', 501, user=2)
+    command(desk, '/title تیتر قدیمی', 501, user=3)
+    click(desk, 502, 'publish', owner=3, token=action)
     command(desk, '/subtitle گزارش تازه از مذاکرات', 502)
     photo = BytesIO()
     Image.new('RGB', (180,320), 'green').save(photo, 'JPEG')
     desk.tg.download_preview_photo = Mock(return_value=photo.getvalue())
     command(desk, '', 503, caption='/photo', photo=[dict(width=180,height=320,file_id='uploaded')])
     click(desk, 504, 'ratio')
-    click(desk, 505, 'cream')
+    click(desk, 505, 'cream', owner=3)
     click(desk, 506, 'cardy')
     click(desk, 501, 'publish', token=action)
     assert db.get(key) == original
-    current = db.draft(1,-100,preview=507)
+    current = db.draft(-100,preview=507)
     data = current['payload']
     assert (data['title'], data['subtitle'], data['photo']) == ('تیتر تازه', 'گزارش تازه از مذاکرات', 'uploaded')
     assert data['story'] and data['theme']=='cream' and data['font']=='cardy'
     assert Image.open(BytesIO(desk.tg.upload_photo.call_args.args[1])).size == (1080,1920)
     assert not desk.tg.send_post.called
     action = f"ed:{current['id']}:{current['version']}:publish"
-    click(desk, 507, '', token=action)
+    click(desk, 507, '', owner=3, token=action)
+    desk.tg.send_post.assert_called_once()
     click(desk, 507, '', token=action)
     desk.tg.send_post.assert_called_once()
     assert desk.tg.send_post.call_args.kwargs['image'] == 'rendered'
@@ -90,7 +92,7 @@ def test_guard_expiry_and_changed_source(desk, monkeypatch):
     key = save(1)
     command(desk, '/desk', 101)
     click(desk, 2, 'formal')
-    old = db.draft(1, -100, preview=3)
+    old = db.draft(-100, preview=3)
     assert old
     monkeypatch.setattr(config, 'ENABLE_TWITTER', False)
     click(desk, 3, 'publish')
@@ -173,14 +175,27 @@ def test_missing_identity_denies_new_and_legacy_publication(desk, monkeypatch):
     assert not desk.tg.upload_photo.called
 
 
-def test_drafts_are_bounded_and_owner_specific():
+def test_drafts_are_bounded_and_chat_specific():
     first = db.create_draft(1,-100,{})
     for _ in range(100):
         token = db.create_draft(1,-100,{})
-    assert not db.draft(1,-100,token=first)
-    assert not db.draft(2,-100,token=token)
-    assert not db.draft(1,-99,token=token)
-    assert db.draft(1,-100,token=token)
+    assert not db.draft(-100,token=first)
+    assert db.draft(-100,token=token)['owner'] == 1
+    assert not db.draft(-99,token=token)
+
+
+def test_competing_edits_and_sends_use_one_shared_version():
+    token = db.create_draft(1, -100, {})
+    first = db.draft(-100, token=token)
+    other = db.draft(-100, token=token)
+    assert db.revise_draft(first, {'text': 'تازه'}, 101)
+    assert not db.revise_draft(other, {'text': 'قدیمی'}, 102)
+    assert not db.claim_publication(None, -200, other)
+    current = db.draft(-100, preview=101)
+    competing = db.draft(-100, token=token)
+    assert db.claim_publication(None, -200, current)
+    assert not db.claim_publication(None, -200, competing)
+    assert not db.revise_draft(competing, {}, 103)
 
 
 def test_channel_timeouts_do_not_retry_or_fallback(monkeypatch):
@@ -254,7 +269,7 @@ def test_original_card_and_digest_offer_editor_before_publication(desk, monkeypa
     generate = Mock(return_value=('تیتر دلخواه', 'زیرتیتر دلخواه', 'انتقال'))
     monkeypatch.setattr(editorial.card_copy, 'for_item', generate)
     desk._send_news_card(-100, 12, item, 'cardy', 'black', None, key, 1)
-    row = db.draft(1, -100, preview=501)
+    row = db.draft(-100, preview=501)
     assert row['payload']['image_only']
     assert row['payload']['title'] == 'تیتر دلخواه'
     keys = str(desk.tg.edit_markup.call_args.args[2])
@@ -263,13 +278,13 @@ def test_original_card_and_digest_offer_editor_before_publication(desk, monkeypa
     assert not desk.tg.send_post.called
     click(desk, 501, 'review')
     click(desk, 502, 'ratio')
-    assert db.draft(1,-100,preview=503)['payload']['story']
+    assert db.draft(-100,preview=503)['payload']['story']
     generate.assert_called_once()
     monkeypatch.setattr(news_digest, 'select_stories', lambda *a, **kw: [
         dict(item=item,key=key,title='تیتر',published=time.time())])
     desk._send_digest(-100, 12, int(time.time()*1000), 'digesty', 'maroon', True, 1)
     click(desk, 504, 'ratio')
-    assert db.draft(1,-100,preview=505)['payload']['story']
+    assert db.draft(-100,preview=505)['payload']['story']
     assert generate.call_count == 2
 
 
@@ -368,14 +383,14 @@ def test_partial_delivery_cannot_be_retried_after_late_rejection(desk):
 def test_confirmed_rejection_releases_only_the_current_claim(desk):
     key = save(1)
     command(desk, '/cover', 101)
-    row = db.draft(1,-100,preview=501)
+    row = db.draft(-100,preview=501)
     client = Telegram(token='test')
     client.s.post = Mock()
     client.s.post.return_value.json.return_value = {'ok':False, 'error_code':400}
     desk.tg.send_post = client.send_post
     click(desk, 501, 'publish')
     assert not db.publication(key, config.CHANNEL_ID)
-    assert db.draft(1,-100,preview=501)['version'] == row['version']
+    assert db.draft(-100,preview=501)['version'] == row['version']
     client.s.post.return_value.json.return_value = {'ok':True, 'result':{'message_id':40}}
     click(desk, 501, 'publish')
     assert db.publication(key, config.CHANNEL_ID) == 40

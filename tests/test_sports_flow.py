@@ -85,7 +85,7 @@ def test_each_graphic_from_menu(bot, kind, source):
     assert not any(c[0] == 'send_post' for c in tg.calls)
 
 
-def test_form_is_bound_to_owner_and_step(bot):
+def test_group_shares_only_current_form_step(bot):
     tg, send, message, tap = bot
     send('/graphic')
     menu = message()
@@ -93,15 +93,13 @@ def test_form_is_bound_to_owner_and_step(bot):
     prompt = message()
     tap('xi', menu)
     assert 'فعال نیست' in tg.sent_messages[-1]
-    send(URL, prompt, user=2)
-    assert 'فعال نیست' in tg.sent_messages[-1]
     send('نام\nمتن\nhttps://bad url', prompt)
     assert 'معتبر' in tg.sent_messages[-1]
-    send('نام\nمتن\n' + URL, prompt)
+    send('نام\nمتن\n' + URL, prompt, user=2)
     confirm = message()
-    tap('confirm', confirm, user=2)
     assert not tg.upload_photo.called
-    tap('confirm', confirm)
+    tap('confirm', confirm, user=3)
+    assert tg.upload_photo.call_count == 1
     tap('confirm', confirm)
     assert tg.upload_photo.call_count == 1
 

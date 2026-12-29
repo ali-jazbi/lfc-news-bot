@@ -1,4 +1,4 @@
-"""Guided sports input. Each step is an owner-bound, versioned editorial draft."""
+"""Guided sports input. Each step is a versioned draft shared within the admin chat."""
 
 import re
 import time

@@ -604,11 +604,12 @@ def create_draft(owner, chat, payload):
     return token
 
 
-def draft(owner, chat, *, token=None, preview=None):
+def draft(chat, *, token=None, preview=None):
+    """Drafts are shared in the authorized chat. Owner records the creator only."""
     with _lock:
-        row = _c().execute("SELECT * FROM editorial_drafts WHERE owner=? AND chat=? "
+        row = _c().execute("SELECT * FROM editorial_drafts WHERE chat=? "
                            "AND (id=? OR preview=?) AND expires>? AND state='draft'",
-                           (owner, str(chat), token, preview, time.time())).fetchone()
+                           (str(chat), token, preview, time.time())).fetchone()
     if row:
         return dict(row, payload=json.loads(row['payload']))
 
