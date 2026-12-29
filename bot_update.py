@@ -6,6 +6,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import threading
@@ -18,6 +19,7 @@ _condition = threading.Condition()
 _active = 0
 _paused = False
 _deployment_lock = None
+_running_head = None
 _local = threading.local()
 
 
@@ -104,45 +106,83 @@ def _run(root, args, stage, timeout=120):
         result = subprocess.run(args, cwd=root, env=env, capture_output=True,
                                 text=True, encoding="utf-8", errors="replace",
                                 timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired):
-        raise UpdateError(stage) from None
+    except subprocess.TimeoutExpired:
+        raise UpdateError(f"{stage} (مهلت {timeout} ثانیه تمام شد)") from None
+    except OSError as exc:
+        raise UpdateError(f"{stage} (خطای سیستم {exc.errno})") from None
     if result.returncode:
-        # Git/pip stderr can contain credential-bearing URLs: never forward it.
-        raise UpdateError(stage)
-    return result.stdout.strip()
+        # Only report known categories. Git and pip can print authenticated URLs.
+        stderr = result.stderr.lower()
+        for pattern, reason in (
+            ("authentication failed|permission denied \\(publickey|could not read username", "دسترسی گیت را بررسی کن"),
+            ("could not resolve|name resolution", "خطای DNS سرور"),
+            ("timed out|failed to connect|network is unreachable", "اتصال شبکهٔ سرور برقرار نشد"),
+            ("dubious ownership", "مالکیت پوشهٔ گیت را بررسی کن"),
+            ("no space left", "فضای دیسک کافی نیست"),
+            ("no module named", "یکی از بسته‌های پایتون در محیط اجرای بات نصب نیست"),
+            ("permission denied", "دسترسی فایل‌های سرور را بررسی کن"),
+        ):
+            if re.search(pattern, stderr):
+                raise UpdateError(f"{stage} ({reason})")
+        raise UpdateError(f"{stage} (کد خروج {result.returncode})")
+    return result.stdout if "-z" in args else result.stdout.strip()
 
 
-def prepare(root):
+def _protected_paths(root):
+    # Older Python versions create venv without its own .gitignore. Never
+    # stash the interpreter, even when the checkout's ignore rules are edited.
+    paths = {".env", "data", "logs", "venv", ".venv", "*.session", "*.session-journal"}
+    for child in root.iterdir():
+        if child.is_dir() and (child / "pyvenv.cfg").is_file():
+            paths.add(child.name)
+    for location in (sys.prefix, os.environ.get("VIRTUAL_ENV")):
+        if location:
+            path = Path(location).absolute()
+            if root in path.parents:
+                paths.add(path.relative_to(root).as_posix())
+    return sorted(paths)
+
+
+def prepare(root, running_head=None):
     root = Path(root).resolve()
-    git = lambda *args, stage="بررسی گیت": _run(root, ["git", *args], stage)
+
+    def git(*args, stage="بررسی گیت"):
+        return _run(root, ["git", *args], stage)
+
     if Path(git("rev-parse", "--show-toplevel")).resolve() != root:
         raise UpdateError("پوشهٔ بات باید ریشهٔ یک checkout مستقل گیت باشد")
     git("symbolic-ref", "--quiet", "HEAD", stage="شاخهٔ فعلی مشخص نیست")
-    git("rev-parse", "--verify", "@{upstream}", stage="upstream شاخه تنظیم نشده")
-    runtime_paths = (".env", "data", "logs", "*.session", "*.session-journal")
+    git("fetch", stage="دریافت آپدیت از گیت‌هاب")
+    target = git("rev-parse", "--verify", "@{upstream}", stage="upstream شاخه تنظیم نشده")
+    old = git("rev-parse", "HEAD")
+    running_head = running_head or old
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", running_head):
+        raise UpdateError("شناسهٔ نسخهٔ در حال اجرا معتبر نیست")
+    runtime_paths = _protected_paths(root)
     if git("ls-files", "--", *runtime_paths):
         raise UpdateError("فایل تنظیمات یا اطلاعات runtime نباید در گیت ثبت شده باشد")
-    git("fetch", stage="دریافت آپدیت از گیت‌هاب")
-    remote_files = git("ls-tree", "-r", "--name-only", "@{upstream}").splitlines()
-    def runtime_file(name):
-        return (name == ".env" or name.split("/")[0] in ("data", "logs")
-                or name.endswith((".session", ".session-journal")))
-    if any(runtime_file(name) for name in remote_files):
+    if old == target == running_head:
+        return {"status": "unchanged", "old_head": old, "new_head": old}
+    git("merge-base", "--is-ancestor", old, target,
+        stage="دریافت آپدیت ممکن نیست، شاخهٔ سرور کامیت محلی یا تاریخچهٔ متفاوت دارد")
+    remote_files = git("ls-tree", "-rz", "--name-only", target).split("\0")
+    if any(name.endswith((".session", ".session-journal")) or
+           any(name == path or name.startswith(path + "/") for path in runtime_paths)
+           for name in remote_files):
         raise UpdateError("نسخهٔ جدید فایل تنظیمات یا اطلاعات runtime را در گیت ثبت کرده است")
     # Exclude runtime even if a local .gitignore edit accidentally exposes it.
     code_paths = (".", *(f":(exclude){name}" for name in runtime_paths))
-    old = git("rev-parse", "HEAD")
     deps_changed = False
     backup = None
-    restore_attempted = False
     try:
         if git("status", "--porcelain", "--", *code_paths):
             changed = set()
             for args in (("diff", "--name-only", "-z"),
                          ("diff", "--cached", "--name-only", "-z"),
                          ("ls-files", "--others", "--exclude-standard", "-z")):
-                changed.update(name for name in git(*args).split("\0")
-                               if name and not runtime_file(name))
+                changed.update(name for name in git(*args, "--", *code_paths).split("\0") if name)
+            if not changed:
+                raise UpdateError("فهرست تغییرات محلی برای پشتیبان‌گیری مشخص نشد")
             # Never include ignored runtime files (-a) or discard local edits.
             # Identity is command-local: server Git need not have a user configured.
             git("-c", "user.name=Bot update backup", "-c",
@@ -157,22 +197,20 @@ def prepare(root):
             backup = backup_ref
             if git("status", "--porcelain", "--", *code_paths):
                 raise UpdateError("تغییرات محلی کامل پشتیبان‌گیری نشدند")
-        git("pull", "--ff-only", "--no-rebase", stage="دریافت آپدیت از گیت‌هاب")
+        # Apply exactly the commit checked above, without fetching a second time.
+        git("merge", "--ff-only", target, stage="اعمال نسخهٔ بررسی‌شده")
         new = git("rev-parse", "HEAD")
-        if old == new:
-            if backup:
-                restore_attempted = True
-                git("stash", "apply", "--index", backup, stage="بازگرداندن تغییرات محلی")
-            return {"status": "unchanged", "old_head": old, "new_head": new}
+        if new != target:
+            raise UpdateError("نسخهٔ دریافت‌شده با نسخهٔ بررسی‌شده یکسان نیست")
         # Check syntax without importing the bot, providers or Hermes.
-        for filename in git("ls-files", "*.py").splitlines():
+        for filename in git("ls-files", "-z", "*.py").rstrip("\0").split("\0"):
             if "hermes" in filename.lower():
                 continue
             try:
                 ast.parse((root / filename).read_text(encoding="utf-8-sig"), filename)
             except (OSError, SyntaxError, UnicodeError):
                 raise UpdateError("بررسی ساختار کد نسخهٔ جدید") from None
-        deps_changed = bool(git("diff", "--name-only", old, new, "--", "requirements.txt"))
+        deps_changed = bool(git("diff", "--name-only", running_head, new, "--", "requirements.txt"))
         if deps_changed:
             _run(root, [sys.executable, "-m", "pip", "install", "-r", "requirements.txt"],
                  "نصب وابستگی‌های نسخهٔ جدید", timeout=600)
@@ -185,8 +223,6 @@ def prepare(root):
     except UpdateError as exc:
         # --keep refuses to overwrite edits made during the update.
         try:
-            if restore_attempted:
-                raise UpdateError("بازگرداندن تغییرات محلی")
             git("reset", "--keep", old, stage="بازگرداندن نسخهٔ قبلی")
             if deps_changed:
                 _run(root, [sys.executable, "-m", "pip", "install", "-r", "requirements.txt"],
@@ -231,9 +267,17 @@ def request(tg, message, restart, *, dry_run=False, service_mode=True):
         tg.send_message(chat, "🔄 آپدیت شروع شد؛ منتظر پایان پردازش خبرهای فعلی می‌مانم…")
         threading.Thread(target=_worker, args=(root, tg, state, restart),
                          name="bot-update", daemon=True).start()
-    except Exception:
+    except Exception as exc:
         _release()
-        tg.send_message(chat, "آپدیت شروع نشد؛ درخواست تکراری است یا قفل آپدیت در اختیار اجرای دیگری است.")
+        if isinstance(exc, UpdateError):
+            reason = str(exc)
+        elif isinstance(exc, BlockingIOError):
+            reason = "قفل آپدیت در اختیار اجرای دیگری است."
+        elif isinstance(exc, OSError):
+            reason = f"دسترسی به پوشهٔ data را بررسی کن (خطای سیستم {exc.errno})."
+        else:
+            reason = "اجرای پردازش پس‌زمینه ممکن نشد."
+        tg.send_message(chat, f"آپدیت شروع نشد. {html.escape(reason)}")
 
 
 def _release():
@@ -256,12 +300,18 @@ def _worker(root, tg, state, restart):
                 raise UpdateError("خبرهای در حال پردازش در زمان مقرر تمام نشدند")
         tg.send_message(state["chat_id"], "⬇️ در حال دریافت و بررسی نسخهٔ جدید…")
         kwargs = {"pass_fds": (_deployment_lock.fileno(),)} if os.name != "nt" else {}
+        command = [sys.executable, str(Path(__file__).resolve()), "--prepare", str(root)]
+        if _running_head:
+            command.append(_running_head)
         result = subprocess.run(
-            [sys.executable, str(Path(__file__).resolve()), "--prepare", str(root)],
+            command,
             cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace",
             **kwargs,
         )
-        outcome = json.loads(result.stdout)
+        try:
+            outcome = json.loads(result.stdout)
+        except ValueError:
+            raise UpdateError(f"پردازش آماده‌سازی پاسخ نداد (کد خروج {result.returncode})") from None
         if result.returncode or outcome.get("status") == "failed":
             raise UpdateError(outcome.get("error", "آماده‌سازی آپدیت"))
         if outcome.get("status") not in ("ready", "unchanged"):
@@ -272,7 +322,8 @@ def _worker(root, tg, state, restart):
             tg.send_message(state["chat_id"],
                             "💾 تغییرات محلی سرور پشتیبان‌گیری شد؛ نسخهٔ پوش‌شده جایگزین می‌شود.")
         if state["status"] == "unchanged":
-            tg.send_message(state["chat_id"], "✅ بات همین حالا آخرین نسخه است؛ ری‌استارت لازم نیست.")
+            head = html.escape(state["new_head"][:12])
+            tg.send_message(state["chat_id"], f"✅ آخرین نسخه روی بات فعاله. کامیت <code>{head}</code>")
             return
         tg.send_message(state["chat_id"], "♻️ بررسی تمام شد؛ بات در حال ری‌استارت است…")
         restart()
@@ -291,11 +342,24 @@ def _worker(root, tg, state, restart):
 
 
 def notify_startup(tg):
+    global _running_head
     import config
     state = _read_state(config.BASE_DIR)
+    _running_head = None
+    if config.UPDATE_ENABLED or state.get("status") == "ready":
+        try:
+            _running_head = _run(config.BASE_DIR, ["git", "rev-parse", "--verify", "HEAD"],
+                                 "تشخیص نسخهٔ در حال اجرا", timeout=5)
+        except UpdateError as exc:
+            log.warning("update: %s", exc)
     if state.get("status") != "ready":
         return
-    head = str(state.get("new_head", ""))[:12]
+    if not _running_head or _running_head != state.get("new_head"):
+        state.update(status="failed", error="نسخهٔ فعال با کامیت مورد انتظار تطبیق داده نشد")
+        _write_state(config.BASE_DIR, state)
+        tg.send_message(state["chat_id"], "⚠️ بات روشن شد ولی اجرای نسخهٔ جدید تأیید نشد. دوباره /update را بزن.")
+        return
+    head = _running_head[:12]
     if tg.send_message(state["chat_id"], f"✅ بات با نسخهٔ جدید روشن شد.\nکامیت: <code>{html.escape(head)}</code>"):
         state["status"] = "complete"
         _write_state(config.BASE_DIR, state)
@@ -315,9 +379,9 @@ def restart_process():
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) != 3 or sys.argv[1] != "--prepare":
+        if len(sys.argv) not in (3, 4) or sys.argv[1] != "--prepare":
             raise UpdateError("آرگومان نامعتبر")
-        print(json.dumps(prepare(sys.argv[2]), ensure_ascii=True))
+        print(json.dumps(prepare(*sys.argv[2:]), ensure_ascii=True))
     except Exception as exc:
         error = str(exc) if isinstance(exc, UpdateError) else "خطای داخلی آماده‌سازی"
         print(json.dumps({"status": "failed", "error": error}, ensure_ascii=True))

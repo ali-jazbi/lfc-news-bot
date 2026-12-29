@@ -1897,14 +1897,15 @@ def bot_loop():
     offset = None
     while not _stop.is_set():
         try:
-            updates = tg.get_updates(offset=offset, timeout=30)
+            # Don't hold a completed deployment behind another long poll.
+            updates = tg.get_updates(offset=offset, timeout=1 if bot_update.paused() else 30)
         except Exception as e:
             log.exception("bot loop error: %s", e)
             updates = None
         if updates is None:
             # get_updates شکست خورد (قطعی تلگرام/شبکه) — بلافاصله دوباره نزنیم؛
             # وگرنه حلقه‌ی پرتعداد ۵۰۲ می‌سازد (دیشب ۱۱ درخواست در ۰.۱۳ ثانیه!)
-            time.sleep(10)
+            _stop.wait(10)
             continue
         for u in updates:
             offset = u["update_id"] + 1

@@ -15,6 +15,7 @@ import config
 @pytest.fixture(autouse=True)
 def update_config(monkeypatch, tmp_path):
     bot_update._release()
+    monkeypatch.setattr(bot_update, "_running_head", None)
     monkeypatch.setattr(config, "BASE_DIR", tmp_path)
     monkeypatch.setattr(config, "UPDATE_ENABLED", True)
     monkeypatch.setattr(config, "ADMIN_USER_IDS", [7])
@@ -105,6 +106,81 @@ def test_real_fast_forward_and_unchanged(repositories):
                       "new_head": git(writer, "rev-parse", "HEAD")}
     assert (server / "main.py").read_text() == "VERSION = 2\n"
     assert bot_update.prepare(server)["status"] == "unchanged"
+
+
+def test_venvs_survive_update_and_never_enter_backup(repositories):
+    writer, server = repositories
+    for folder in ("venv", ".venv", "custom-python"):
+        env = server / folder
+        env.mkdir()
+        (env / "pyvenv.cfg").write_text("local")
+        (env / "python").write_text("interpreter")
+    (server / "local.txt").write_text("edit")
+    (writer / "نام.py").write_text("n = 1")
+    publish(writer)
+    result = bot_update.prepare(server)
+    assert result["status"] == "ready"
+    assert git(server, "ls-tree", "-r", "--name-only", result["backup_ref"]+"^3") == "local.txt"
+    for folder in ("venv", ".venv", "custom-python"):
+        assert (server / folder / "python").read_text() == "interpreter"
+
+
+def test_update_after_manual_pull_restarts_stale_process(repositories):
+    writer, server = repositories
+    running = git(server, "rev-parse", "HEAD")
+    publish(writer)
+    git(server, "pull", "--ff-only")
+    current = git(server, "rev-parse", "HEAD")
+    assert bot_update.prepare(server, running)["status"] == "ready"
+    assert bot_update.prepare(server, current)["status"] == "unchanged"
+
+
+def test_noop_does_not_stash_local_edits(repositories):
+    _, server = repositories
+    (server / "main.py").write_text("LOCAL = True")
+    assert bot_update.prepare(server)["status"] == "unchanged"
+    assert git(server, "stash", "list") == ""
+    assert (server / "main.py").read_text() == "LOCAL = True"
+
+
+def test_real_worker_restarts_and_runs_new_entrypoint(repositories):
+    """Real fetch, preparation subprocess, exec, and a second startup. No Telegram network."""
+    writer, server = repositories
+    (writer / "bot_update.py").write_bytes(Path(bot_update.__file__).read_bytes())
+    (writer / "config.py").write_text(
+        "from pathlib import Path\nBASE_DIR = Path(__file__).parent\n"
+        "ADMIN_CHAT_ID = '-100'\nADMIN_USER_IDS = [7]\nUPDATE_ENABLED = True\nUPDATE_DRAIN_TIMEOUT = 5\n"
+    )
+    entry = """
+import sys, threading
+import bot_update, config
+
+class Telegram:
+    def send_message(self, chat, text):
+        return True
+
+if __name__ == '__main__':
+    tg = Telegram()
+    bot_update.notify_startup(tg)
+    assert sys.argv[1:] == ['--commands-only']
+"""
+    publish(writer, entry + """
+    restart = threading.Event()
+    bot_update.request(tg, {'chat': {'id': -100}, 'from': {'id': 7}, 'text': '/update', 'message_id': 15},
+                       restart.set)
+    assert restart.wait(30)
+    bot_update.restart_process()
+""")
+    git(server, "pull", "--ff-only")
+    publish(writer, entry + """
+    (config.BASE_DIR / 'data' / 'new-process').write_text('started')
+""")
+    subprocess.run([sys.executable, "main.py", "--commands-only"], check=True, cwd=server,
+                   capture_output=True, timeout=45)
+    assert (server / "data" / "new-process").read_text() == "started"
+    state = bot_update._read_state(server)
+    assert state["status"] == "complete"
+    assert state["new_head"] == git(writer, "rev-parse", "HEAD")
 
 
 @pytest.mark.parametrize("code", ["broken = (", "import missing_update_test_module\n"])
@@ -371,7 +447,8 @@ def test_raw_subprocess_errors_are_not_exposed(monkeypatch, repositories, caplog
     assert "test-private-sentinel" not in caplog.text
 
 
-def test_startup_reports_completion_once_and_retries_failed_notification(fake_tg):
+def test_startup_reports_completion_once_and_retries_failed_notification(fake_tg, monkeypatch):
+    monkeypatch.setattr(bot_update, "_run", lambda *a, **kw: "a" * 40)
     bot_update._write_state(config.BASE_DIR, {"status": "ready", "chat_id": -100, "new_head": "a" * 40})
     fake_tg.fail_send = True
     bot_update.notify_startup(fake_tg)
@@ -382,6 +459,15 @@ def test_startup_reports_completion_once_and_retries_failed_notification(fake_tg
     before = len(fake_tg.calls)
     bot_update.notify_startup(fake_tg)
     assert len(fake_tg.calls) == before
+
+
+def test_startup_does_not_claim_wrong_commit(fake_tg, monkeypatch):
+    monkeypatch.setattr(bot_update, "_run", lambda *a, **kw: "b" * 40)
+    bot_update._write_state(config.BASE_DIR, {"status": "ready", "chat_id": -100, "new_head": "a" * 40})
+    bot_update.notify_startup(fake_tg)
+    assert bot_update._running_head == "b" * 40
+    assert bot_update._read_state(config.BASE_DIR)["status"] == "failed"
+    assert "تأیید نشد" in fake_tg.sent_messages[-1]
 
 
 def test_restart_replaces_only_current_bot_with_same_interpreter(monkeypatch):
