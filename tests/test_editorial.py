@@ -148,9 +148,25 @@ def test_failed_send_cannot_replay_or_supply_reply(desk):
     desk.tg.send_post.assert_called_once()
 
 
+@pytest.mark.parametrize('admins', [[], [7]])
+def test_group_member_can_publish_without_update_permission(desk, monkeypatch, admins):
+    key = save(1)
+    monkeypatch.setattr(config, 'ADMIN_USER_IDS', admins)
+    click(desk, 101, '', token=f's2c:{key}')
+    desk.tg.send_post.assert_called_once()
+    save(2)
+    command(desk, '/cover', 102)
+    click(desk, 501, 'publish')
+    assert desk.tg.send_post.call_count == 2
+
+
 def test_missing_identity_denies_new_and_legacy_publication(desk, monkeypatch):
     key = save(1)
-    monkeypatch.setattr(config, 'ADMIN_USER_IDS', [])
+    assert not editorial.authorized(None, -100)
+    assert not editorial.authorized(0, -100)
+    click(desk, 101, '', chat=-200, token=f's2c:{key}')
+    assert not desk.tg.send_post.called
+    monkeypatch.setattr(config, 'ADMIN_CHAT_ID', '')
     command(desk, '/cover', 101)
     click(desk, 101, '', token=f's2c:{key}')
     assert not desk.tg.send_post.called

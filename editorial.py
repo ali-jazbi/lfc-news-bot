@@ -22,7 +22,7 @@ from telegram_api import REJECTED, preview_photo_id
 
 
 STALE = 'این نسخه دیگر فعال نیست. آخرین پیش‌نمایش را بررسی کن.'
-DENIED = 'فقط مدیر مجاز در گفت‌وگوی مدیریت می‌تواند این کار را انجام دهد.'
+DENIED = 'این کار فقط در گروه مدیریت امکان‌پذیر است.'
 VISUAL = ('cover', 'digest', 'graphic')
 COMMANDS = {'/press', '/archive', '/tier', '/suggestions', '/graphic', '/matchday', '/diagnose',
             '/cover', '/desk', '/title', '/subtitle', '/photo', '/digeststory'}
@@ -30,8 +30,7 @@ COMMANDS = {'/press', '/archive', '/tier', '/suggestions', '/graphic', '/matchda
 
 def authorized(user, chat):
     return (bool(config.ADMIN_CHAT_ID) and str(chat) == str(config.ADMIN_CHAT_ID)
-            and type(user) is int and user > 0
-            and user in config.ADMIN_USER_IDS)
+            and type(user) is int and user > 0)
 
 
 def source(key):

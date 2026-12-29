@@ -182,10 +182,10 @@ def test_failed_preview_cannot_start_match(bot):
     assert not matchday.state()
 
 
-def test_unauthorized_and_invalid_source(bot):
+def test_unlisted_member_can_open_menu_but_invalid_source_is_rejected(bot):
     tg, send, _message, _tap = bot
     send('گرافیک', user=77)
-    assert 'مدیر مجاز' in tg.sent_messages[-1]
+    assert 'کدام کارت' in tg.sent_messages[-1]
     send('گرافیک نقل قول\nنام\nمتن\nhttps://bad url')
     assert 'معتبر' in tg.sent_messages[-1]
     assert not tg.upload_photo.called
